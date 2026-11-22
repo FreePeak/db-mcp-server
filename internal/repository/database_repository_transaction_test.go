@@ -2,6 +2,10 @@ package repository
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"path/filepath"
 	"testing"
 
@@ -81,5 +85,164 @@ func TestDatabaseAdapter_RealSQLiteTransactionSurvivesRequestCancellation(t *tes
 	}
 	if count != 0 {
 		t.Fatalf("rollback did not discard the insert; got %d rows", count)
+	}
+}
+
+// stmtLog records how the fake driver receives statements in these tests.
+type stmtLog struct {
+	prepared []string // statements that arrived through Prepare
+	direct   []string // statements that arrived as a plain query
+	open     int      // prepared statements not yet closed
+	failOn   string   // statement whose execution returns an error
+}
+
+func (l *stmtLog) check(query string) error {
+	if query == l.failOn {
+		return errors.New("statement rejected")
+	}
+	return nil
+}
+
+// newStmtLogAdapter wraps a database/sql pool over the recording driver.
+// sql.OpenDB needs no driver registration, so no global state is added.
+func newStmtLogAdapter(t *testing.T) (*DatabaseAdapter, *stmtLog) {
+	t.Helper()
+	log := &stmtLog{}
+	pool := sql.OpenDB(stmtLogConnector{log: log})
+	t.Cleanup(func() { _ = pool.Close() })
+	return &DatabaseAdapter{db: stmtLogDatabase{pool: pool}}, log
+}
+
+type stmtLogDatabase struct{ pool *sql.DB }
+
+func (d stmtLogDatabase) Query(ctx context.Context, q string, args ...interface{}) (*sql.Rows, error) {
+	return d.pool.QueryContext(ctx, q, args...)
+}
+func (d stmtLogDatabase) Exec(ctx context.Context, q string, args ...interface{}) (sql.Result, error) {
+	return d.pool.ExecContext(ctx, q, args...)
+}
+func (d stmtLogDatabase) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	return d.pool.BeginTx(ctx, opts)
+}
+func (d stmtLogDatabase) IsReadOnly() bool               { return false }
+func (d stmtLogDatabase) Ping(ctx context.Context) error { return d.pool.PingContext(ctx) }
+func (d stmtLogDatabase) DB() *sql.DB                    { return d.pool }
+
+type stmtLogConnector struct{ log *stmtLog }
+
+func (c stmtLogConnector) Connect(context.Context) (driver.Conn, error) {
+	return stmtLogConn(c), nil
+}
+func (c stmtLogConnector) Driver() driver.Driver { return nil }
+
+type stmtLogConn struct{ log *stmtLog }
+
+func (c stmtLogConn) Prepare(query string) (driver.Stmt, error) {
+	c.log.prepared = append(c.log.prepared, query)
+	c.log.open++
+	return stmtLogStmt{log: c.log, query: query}, nil
+}
+func (stmtLogConn) Close() error              { return nil }
+func (stmtLogConn) Begin() (driver.Tx, error) { return stmtLogTx{}, nil }
+func (stmtLogConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return stmtLogTx{}, nil
+}
+func (c stmtLogConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.log.direct = append(c.log.direct, query)
+	if err := c.log.check(query); err != nil {
+		return nil, err
+	}
+	return stmtLogRows{}, nil
+}
+
+type stmtLogStmt struct {
+	log   *stmtLog
+	query string
+}
+
+func (s stmtLogStmt) Close() error { s.log.open--; return nil }
+func (stmtLogStmt) NumInput() int  { return -1 }
+func (stmtLogStmt) Exec([]driver.Value) (driver.Result, error) {
+	return nil, errors.New("exec not used")
+}
+func (s stmtLogStmt) Query([]driver.Value) (driver.Rows, error) {
+	if err := s.log.check(s.query); err != nil {
+		return nil, err
+	}
+	return stmtLogRows{}, nil
+}
+
+type stmtLogRows struct{}
+
+func (stmtLogRows) Columns() []string         { return []string{"result"} }
+func (stmtLogRows) Close() error              { return nil }
+func (stmtLogRows) Next([]driver.Value) error { return io.EOF }
+
+type stmtLogTx struct{}
+
+func (stmtLogTx) Commit() error   { return nil }
+func (stmtLogTx) Rollback() error { return nil }
+
+func TestTxAdapter_ReadOnlyQueryUsesOnePreparedStatement(t *testing.T) {
+	adapter, log := newStmtLogAdapter(t)
+	ctx := context.Background()
+	tx, err := adapter.Begin(ctx, &domain.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin read-only transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(ctx, "SELECT 1")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(log.prepared) != 1 || len(log.direct) != 0 {
+		t.Fatalf("read-only query: prepared=%v direct=%v, want exactly one prepared statement", log.prepared, log.direct)
+	}
+	if log.open != 1 {
+		t.Fatalf("statement closed before rows were closed: open=%d", log.open)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows: %v", err)
+	}
+	if log.open != 0 {
+		t.Fatalf("statement still open after rows were closed: open=%d", log.open)
+	}
+}
+
+func TestTxAdapter_WritableQueryIsNotPrepared(t *testing.T) {
+	adapter, log := newStmtLogAdapter(t)
+	ctx := context.Background()
+	tx, err := adapter.Begin(ctx, &domain.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(ctx, "SELECT 1")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	_ = rows.Close()
+	if len(log.prepared) != 0 || len(log.direct) != 1 {
+		t.Fatalf("writable query: prepared=%v direct=%v, want the plain query path", log.prepared, log.direct)
+	}
+}
+
+func TestTxAdapter_ReadOnlyQueryErrorClosesStatement(t *testing.T) {
+	adapter, log := newStmtLogAdapter(t)
+	log.failOn = "SELECT boom"
+	ctx := context.Background()
+	tx, err := adapter.Begin(ctx, &domain.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin read-only transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Query(ctx, "SELECT boom"); err == nil {
+		t.Fatal("expected the failing query to return an error")
+	}
+	if log.open != 0 {
+		t.Fatalf("statement leaked after a failed query: open=%d", log.open)
 	}
 }
