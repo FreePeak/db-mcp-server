@@ -409,6 +409,20 @@ func supportsReadOnlyTx(dbType string) bool {
 	return false
 }
 
+// readOnlyTx reports whether a query on dbID runs inside a READ ONLY
+// transaction that is always rolled back: the call is read-only and the engine
+// can open such a transaction.
+func (uc *DatabaseUseCase) readOnlyTx(ctx context.Context, dbID string, db domain.Database) (bool, error) {
+	if !readOnlyCall(ctx, db) {
+		return false, nil
+	}
+	dbType, err := uc.GetDatabaseType(dbID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get database type: %w", err)
+	}
+	return supportsReadOnlyTx(dbType), nil
+}
+
 // runQuery is the single scan/format path behind both query entries. capRows
 // applies the database's max_rows cap to the SQL sent to the engine; audit and
 // performance tracking always record the original query text.
@@ -443,14 +457,6 @@ func (uc *DatabaseUseCase) runQuery(ctx context.Context, dbID, query string, par
 		}
 	}
 
-	// Cost gate (agent path only): estimate the statement that will actually
-	// run, including any injected LIMIT, before the engine executes it.
-	if capRows {
-		if err := uc.enforceQueryCost(ctx, dbID, db, execQuery, params); err != nil {
-			return "", err
-		}
-	}
-
 	// PostgreSQL read-only queries run inside a READ ONLY transaction that
 	// is always rolled back. A SELECT can flip a session setting such as
 	// set_config('default_transaction_read_only','off',false); the rollback
@@ -458,14 +464,19 @@ func (uc *DatabaseUseCase) runQuery(ctx context.Context, dbID, query string, par
 	// engines keep the plain query path (go-ora rejects read-only
 	// transactions). A caller whose grant holds no db:write or db:admin gets
 	// the same transaction on writable connections, so a read-scoped call
-	// cannot write through a function such as setval.
-	readOnlyTx := false
-	if readOnlyCall(ctx, db) {
-		dbType, typeErr := uc.GetDatabaseType(dbID)
-		if typeErr != nil {
-			return "", fmt.Errorf("failed to get database type: %w", typeErr)
+	// cannot write through a function such as setval. Decided before the
+	// cost gate so the estimate runs under the same boundary.
+	readOnlyTx, err := uc.readOnlyTx(ctx, dbID, db)
+	if err != nil {
+		return "", err
+	}
+
+	// Cost gate (agent path only): estimate the statement that will actually
+	// run, including any injected LIMIT, before the engine executes it.
+	if capRows {
+		if err := uc.enforceQueryCost(ctx, dbID, db, execQuery, params, readOnlyTx); err != nil {
+			return "", err
 		}
-		readOnlyTx = supportsReadOnlyTx(dbType)
 	}
 
 	// Execute query with performance tracking so the in-process tracker

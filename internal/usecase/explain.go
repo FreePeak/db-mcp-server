@@ -66,7 +66,11 @@ func (uc *DatabaseUseCase) ExecuteExplain(ctx context.Context, dbID, statement s
 	// the database has a cost limit.
 	if analyze {
 		if limit := queryCostLimit(ctx, db); limit > 0 {
-			if err := uc.checkQueryCost(ctx, dbID, db, dbType, statement, nil, limit); err != nil {
+			readOnlyTx, err := uc.readOnlyTx(ctx, dbID, db)
+			if err != nil {
+				return "", err
+			}
+			if err := uc.checkQueryCost(ctx, dbID, db, dbType, statement, nil, readOnlyTx, limit); err != nil {
 				return "", err
 			}
 		}
