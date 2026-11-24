@@ -63,10 +63,18 @@ var dollarTagRe = regexp.MustCompile(`^\$[A-Za-z_][A-Za-z0-9_]*\$`)
 // inside them cannot evade or trigger the check, then applies an allowlist of
 // read-only leading verbs plus a conservative scan for mutating keywords.
 //
+// Any text after the first statement separator is a second statement, so the
+// whole payload is a write. Statements are never read as a batch: a stacked
+// COMMIT or SET would end the read-only transaction or lift its default.
+//
 // This is a best-effort textual guardrail, not a sandbox: pair it with the
 // engine's own enforcement and always connect with a least-privilege user.
 func IsWriteStatement(query string) bool {
-	tokens := sqlWordTokens(stripSQLLiterals(query))
+	stripped := stripSQLLiterals(query)
+	if idx := strings.IndexByte(stripped, ';'); idx >= 0 && strings.TrimSpace(stripped[idx+1:]) != "" {
+		return true
+	}
+	tokens := sqlWordTokens(stripped)
 	if len(tokens) == 0 {
 		return false
 	}
@@ -91,13 +99,20 @@ func IsWriteStatement(query string) bool {
 func sqlWordTokens(s string) []string { return sqlWordRe.FindAllString(s, -1) }
 
 // stripSQLLiterals removes comments and quoted literals/identifiers from a
-// SQL string so keyword classification sees only structural tokens:
-//   - line comments: -- ...\n
-//   - block comments: /* ... */ (non-nested)
+// SQL string so keyword classification sees only structural tokens. Where the
+// dialects differ it follows PostgreSQL's lexer, because a span the guard hides
+// but the server executes is a bypass:
+//   - line comments: -- ... up to a newline or a carriage return
+//   - block comments: /* ... */, nested as PostgreSQL nests them
 //   - single-quoted strings with ” escaping
+//   - escape strings: E'...' where a backslash escapes the next character
 //   - double-quoted identifiers with "" escaping
 //   - backtick identifiers with “ escaping
-//   - dollar-quoted strings: $$...$$ and $tag$...$tag$ (PostgreSQL)
+//   - dollar-quoted strings: $$...$$ and $tag$...$tag$, except a "$" that
+//     continues an identifier, as in x$a$ (PostgreSQL)
+//
+// Each comment and literal becomes one space, so the words either side of it
+// stay separate tokens.
 func stripSQLLiterals(query string) string {
 	var b strings.Builder
 	b.Grow(len(query))
@@ -108,15 +123,16 @@ func stripSQLLiterals(query string) string {
 		c := query[i]
 		switch {
 		case c == '-' && i+1 < n && query[i+1] == '-':
-			for i < n && query[i] != '\n' {
+			for i < n && query[i] != '\n' && query[i] != '\r' {
 				i++
 			}
+			b.WriteByte(' ')
 		case c == '/' && i+1 < n && query[i+1] == '*':
-			i += 2
-			for i+1 < n && (query[i] != '*' || query[i+1] != '/') {
-				i++
-			}
-			i = min(i+2, n)
+			i = skipBlockComment(query, i)
+			b.WriteByte(' ')
+		case c == '\'' && startsEscapeString(query, i):
+			i = skipEscapeString(query, i)
+			b.WriteByte(' ')
 		case c == '\'':
 			i = skipQuoted(query, i, '\'', '\'')
 			b.WriteByte(' ')
@@ -131,7 +147,7 @@ func stripSQLLiterals(query string) string {
 		case c == '`':
 			i = skipQuoted(query, i, '`', '`')
 			b.WriteByte(' ')
-		case c == '$':
+		case c == '$' && !continuesIdentifier(query, i):
 			if tag := dollarTagRe.FindString(query[i:]); tag != "" {
 				i = skipDollarQuoted(query, i, tag)
 				b.WriteByte(' ')
@@ -166,6 +182,78 @@ func skipQuoted(query string, pos int, open, close byte) int {
 		i++
 	}
 	return n
+}
+
+// skipBlockComment returns the index just past the block comment at pos.
+// PostgreSQL nests block comments, so /* a /* b */ c */ is a single comment.
+func skipBlockComment(query string, pos int) int {
+	depth := 0
+	n := len(query)
+	for i := pos; i < n; {
+		switch {
+		case query[i] == '/' && i+1 < n && query[i+1] == '*':
+			depth++
+			i += 2
+		case query[i] == '*' && i+1 < n && query[i+1] == '/':
+			depth--
+			i += 2
+			if depth == 0 {
+				return i
+			}
+		default:
+			i++
+		}
+	}
+	return n
+}
+
+// startsEscapeString reports whether the quote at query[i] opens a PostgreSQL
+// escape string: an E or e that begins a token, directly before the quote.
+func startsEscapeString(query string, i int) bool {
+	if i == 0 || (query[i-1] != 'E' && query[i-1] != 'e') {
+		return false
+	}
+	return i == 1 || !isIdentChar(query[i-2])
+}
+
+// skipEscapeString returns the index just past the E'...' string whose opening
+// quote is at pos. Inside it a backslash escapes the next byte, so \' does not
+// close the string; a doubled quote is still an escaped quote.
+func skipEscapeString(query string, pos int) int {
+	n := len(query)
+	for i := pos + 1; i < n; {
+		switch query[i] {
+		case '\\':
+			i += 2
+		case '\'':
+			if i+1 < n && query[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1
+		default:
+			i++
+		}
+	}
+	return n
+}
+
+// continuesIdentifier reports whether the "$" at query[i] is part of the name
+// before it. PostgreSQL reads x$a$ as one identifier, so no dollar quote starts
+// there. A run that begins with a digit is a number, and a "$" after it starts
+// a dollar quote.
+func continuesIdentifier(query string, i int) bool {
+	j := i
+	for j > 0 && isIdentChar(query[j-1]) {
+		j--
+	}
+	return j < i && (query[j] < '0' || query[j] > '9')
+}
+
+// isIdentChar reports whether c can appear inside a PostgreSQL identifier.
+func isIdentChar(c byte) bool {
+	return c == '_' || c == '$' || c >= 0x80 ||
+		('0' <= c && c <= '9') || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
 }
 
 // isQuotedSetConfigCall reports whether the double-quoted identifier at
