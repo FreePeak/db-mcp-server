@@ -186,6 +186,7 @@ func stripSQLLiterals(query string) string {
 
 	i := 0
 	n := len(query)
+	run := identRun{query: query}
 	for i < n {
 		c := query[i]
 		switch {
@@ -214,7 +215,7 @@ func stripSQLLiterals(query string) string {
 		case c == '`':
 			i = skipQuoted(query, i, '`', '`')
 			b.WriteByte(' ')
-		case c == '$' && !continuesIdentifier(query, i):
+		case c == '$' && !run.continuesAt(i):
 			if tag := dollarTagRe.FindString(query[i:]); tag != "" {
 				i = skipDollarQuoted(query, i, tag)
 				b.WriteByte(' ')
@@ -306,16 +307,26 @@ func skipEscapeString(query string, pos int, quote byte) int {
 	return n
 }
 
-// continuesIdentifier reports whether the "$" at query[i] is part of the name
-// before it. PostgreSQL reads x$a$ as one identifier, so no dollar quote starts
-// there. A run that begins with a digit is a number, and a "$" after it starts
-// a dollar quote.
-func continuesIdentifier(query string, i int) bool {
-	j := i
-	for j > 0 && isIdentChar(query[j-1]) {
-		j--
+// identRun tracks the identifier run that ends just before the scan position.
+// It reads the raw query, so bytes inside a skipped literal or comment still
+// count toward the run, and it moves forward only, so the whole scan is linear.
+type identRun struct {
+	query string
+	pos   int // bytes before pos have been classified
+	start int // first byte of the run ending at pos-1, or pos when there is none
+}
+
+// continuesAt reports whether the "$" at query[i] is part of the name before
+// it. PostgreSQL reads x$a$ as one identifier, so no dollar quote starts there.
+// A run that begins with a digit is a number, and a "$" after it starts a
+// dollar quote. Calls must use non-decreasing i.
+func (r *identRun) continuesAt(i int) bool {
+	for ; r.pos < i; r.pos++ {
+		if !isIdentChar(r.query[r.pos]) {
+			r.start = r.pos + 1
+		}
 	}
-	return j < i && (query[j] < '0' || query[j] > '9')
+	return r.start < i && (r.query[r.start] < '0' || r.query[r.start] > '9')
 }
 
 // isIdentChar reports whether c can appear inside a PostgreSQL identifier.

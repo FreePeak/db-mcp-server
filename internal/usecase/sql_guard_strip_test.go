@@ -127,6 +127,8 @@ const (
 	linearSmallSize = 64 << 10
 	linearLargeSize = 256 << 10
 	mebibyte        = 1 << 20
+	// megabyteBudget bounds one 1 MiB call: 2s normally, scaled under -race.
+	megabyteBudget = 2 * time.Second * timingSlowdown
 )
 
 // quadraticPatterns are the repeats that made the backward identifier walk
@@ -189,9 +191,11 @@ func TestStripSQLLiteralsLinearTime(t *testing.T) {
 				t.Errorf("256 KiB/64 KiB ratio for %q = %.1f, want < 8 (linear is about 4)", p, ratio)
 			}
 
-			if _, ok := finishesWithin(2*time.Second, func() { stripSQLLiterals(mib) }); !ok {
-				t.Errorf("stripSQLLiterals on 1 MiB of %q did not finish within 2s", p)
+			d, ok := finishesWithin(megabyteBudget, func() { stripSQLLiterals(mib) })
+			if !ok {
+				t.Errorf("stripSQLLiterals on 1 MiB of %q did not finish within %v", p, megabyteBudget)
 			}
+			t.Logf("stripSQLLiterals 1 MiB %v (finished=%v)", d, ok)
 		})
 	}
 }
@@ -202,9 +206,11 @@ func TestIsWriteStatementLinearTime(t *testing.T) {
 	for _, p := range quadraticPatterns {
 		t.Run(p, func(t *testing.T) {
 			mib := repeatTo(p, mebibyte)
-			if _, ok := finishesWithin(2*time.Second, func() { IsWriteStatement(mib) }); !ok {
-				t.Errorf("IsWriteStatement on 1 MiB of %q did not finish within 2s", p)
+			d, ok := finishesWithin(megabyteBudget, func() { IsWriteStatement(mib) })
+			if !ok {
+				t.Errorf("IsWriteStatement on 1 MiB of %q did not finish within %v", p, megabyteBudget)
 			}
+			t.Logf("IsWriteStatement 1 MiB %v (finished=%v)", d, ok)
 		})
 	}
 }
