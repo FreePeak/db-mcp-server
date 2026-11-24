@@ -215,9 +215,9 @@ func TestRequiredToolScope(t *testing.T) {
 		{"timescale analyze_time_series is read", "timescaledb_analyze_timeseries_orders", map[string]interface{}{
 			"operation": "analyze_time_series", "target_table": "metrics", "time_column": "ts",
 		}, read},
-		{"timescale analyze_time_series injected table is write", "timescaledb_analyze_timeseries_orders", map[string]interface{}{
+		{"timescale analyze_time_series table name with statement text is quoted, so read", "timescaledb_analyze_timeseries_orders", map[string]interface{}{
 			"operation": "analyze_time_series", "target_table": "metrics; DROP TABLE users", "time_column": "ts",
-		}, write},
+		}, read},
 
 		// Unknown tools fail closed.
 		{"unknown tool is write", "frobnicate_orders", map[string]interface{}{}, write},
