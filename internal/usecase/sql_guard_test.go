@@ -74,6 +74,15 @@ func TestIsWriteStatement(t *testing.T) {
 		{"select into user variable", "SELECT id INTO @v FROM t", true},
 		{"explain of select into", "EXPLAIN SELECT * INTO newt FROM orders", true},
 
+		// MySQL reads a comment as whitespace and runs the body of /*! ... */,
+		// so these file writes must be caught even though the comment hides
+		// the INTO keyword from the token scan.
+		{"select into outfile split by comment", "SELECT 1 INTO/**/OUTFILE 'out.txt'", true},
+		{"select into dumpfile split by comment", "SELECT 1 INTO/**/DUMPFILE 'out.bin'", true},
+		{"select into outfile in executable comment", "SELECT 1 /*!INTO OUTFILE 'out.txt'*/", true},
+		{"select into outfile in versioned comment", "SELECT 1 /*!50000INTO OUTFILE 'out.txt'*/", true},
+		{"outfile identifier suffix", "SELECT outfile_count FROM t", false},
+
 		// INTO inside literals, comments or identifiers is not a keyword.
 		{"into inside string literal", "SELECT 'into' AS x", false},
 		{"into inside identifier", "SELECT into_date FROM t", false},

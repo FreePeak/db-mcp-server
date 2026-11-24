@@ -58,6 +58,13 @@ var leadingOnlyWriteKeywords = map[string]bool{
 var sqlWordRe = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 var dollarTagRe = regexp.MustCompile(`^\$[A-Za-z_][A-Za-z0-9_]*\$`)
 
+// mysqlFileWriteRe matches the keywords of MySQL's server-side file writes
+// (SELECT ... INTO OUTFILE / DUMPFILE). It runs on the raw statement, before
+// comments are stripped, because MySQL treats a comment as whitespace and
+// runs the body of /*! ... */, so "INTO/**/OUTFILE" writes a file that the
+// token scan cannot see. A quoted or commented mention is refused too.
+var mysqlFileWriteRe = regexp.MustCompile(`(?i)\b(OUTFILE|DUMPFILE)\b`)
+
 // IsWriteStatement reports whether a SQL statement mutates data or schema.
 // It strips comments and string literals before classification so keywords
 // inside them cannot evade or trigger the check, then applies an allowlist of
@@ -70,6 +77,9 @@ var dollarTagRe = regexp.MustCompile(`^\$[A-Za-z_][A-Za-z0-9_]*\$`)
 // This is a best-effort textual guardrail, not a sandbox: pair it with the
 // engine's own enforcement and always connect with a least-privilege user.
 func IsWriteStatement(query string) bool {
+	if mysqlFileWriteRe.MatchString(query) {
+		return true
+	}
 	stripped := stripSQLLiterals(query)
 	if idx := strings.IndexByte(stripped, ';'); idx >= 0 && strings.TrimSpace(stripped[idx+1:]) != "" {
 		return true
