@@ -432,9 +432,11 @@ func (uc *DatabaseUseCase) runQuery(ctx context.Context, dbID, query string, par
 	// set_config('default_transaction_read_only','off',false); the rollback
 	// undoes that change before the pooled connection is reused. Other
 	// engines keep the plain query path (go-ora rejects read-only
-	// transactions).
+	// transactions). A caller whose grant holds no db:write or db:admin gets
+	// the same transaction on writable connections, so a read-scoped call
+	// cannot write through a function such as setval.
 	readOnlyTx := false
-	if db.IsReadOnly() {
+	if db.IsReadOnly() || CallerFromContext(ctx).ReadOnly {
 		dbType, typeErr := uc.GetDatabaseType(dbID)
 		if typeErr != nil {
 			return "", fmt.Errorf("failed to get database type: %w", typeErr)
