@@ -58,12 +58,69 @@ var leadingOnlyWriteKeywords = map[string]bool{
 var sqlWordRe = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 var dollarTagRe = regexp.MustCompile(`^\$[A-Za-z_][A-Za-z0-9_]*\$`)
 
-// mysqlFileWriteRe matches the keywords of MySQL's server-side file writes
-// (SELECT ... INTO OUTFILE / DUMPFILE). It runs on the raw statement, before
-// comments are stripped, because MySQL treats a comment as whitespace and
-// runs the body of /*! ... */, so "INTO/**/OUTFILE" writes a file that the
-// token scan cannot see. A quoted or commented mention is refused too.
-var mysqlFileWriteRe = regexp.MustCompile(`(?i)\b(OUTFILE|DUMPFILE)\b`)
+// mysqlFileWriteRe matches MySQL's server-side file write, INTO OUTFILE or
+// INTO DUMPFILE, in code text only (see mysqlCodeText).
+var mysqlFileWriteRe = regexp.MustCompile(`(?i)\bINTO\s+(OUTFILE|DUMPFILE)\b`)
+
+// writesMySQLFile reports whether MySQL would run an INTO OUTFILE/DUMPFILE
+// clause. The server's sql_mode decides whether backslash escapes strings, so
+// the statement is read both ways and refused if either reading shows the write.
+func writesMySQLFile(query string) bool {
+	return mysqlFileWriteRe.MatchString(mysqlCodeText(query, true)) ||
+		mysqlFileWriteRe.MatchString(mysqlCodeText(query, false))
+}
+
+// mysqlCodeText returns the statement with comments and quoted spans replaced
+// by one space each, so only code remains. Comments follow MySQL: "--" needs a
+// following space or control character, "#" runs to end of line, and "/* */"
+// does not nest. The body of an executable comment /*!NNNNN ... */ is code, so
+// its version digits are dropped and its contents are kept.
+func mysqlCodeText(query string, backslashEscapes bool) string {
+	var b strings.Builder
+	b.Grow(len(query))
+	n := len(query)
+	for i := 0; i < n; {
+		c := query[i]
+		switch {
+		case c == '-' && i+2 < n && query[i+1] == '-' && query[i+2] <= ' ',
+			c == '#':
+			for i < n && query[i] != '\n' && query[i] != '\r' {
+				i++
+			}
+			b.WriteByte(' ')
+		case strings.HasPrefix(query[i:], "/*!"):
+			i += 3
+			for k := 0; k < 5 && i < n && query[i] >= '0' && query[i] <= '9'; k++ {
+				i++
+			}
+			b.WriteByte(' ')
+		case strings.HasPrefix(query[i:], "/*"):
+			if end := strings.Index(query[i+2:], "*/"); end >= 0 {
+				i += end + 4
+			} else {
+				i = n
+			}
+			b.WriteByte(' ')
+		case c == '*' && i+1 < n && query[i+1] == '/':
+			i += 2
+			b.WriteByte(' ')
+		case c == '\'' || c == '"':
+			if backslashEscapes {
+				i = skipEscapeString(query, i, c)
+			} else {
+				i = skipQuoted(query, i, c, c)
+			}
+			b.WriteByte(' ')
+		case c == '`':
+			i = skipQuoted(query, i, '`', '`')
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
 
 // IsWriteStatement reports whether a SQL statement mutates data or schema.
 // It strips comments and string literals before classification so keywords
@@ -77,7 +134,7 @@ var mysqlFileWriteRe = regexp.MustCompile(`(?i)\b(OUTFILE|DUMPFILE)\b`)
 // This is a best-effort textual guardrail, not a sandbox: pair it with the
 // engine's own enforcement and always connect with a least-privilege user.
 func IsWriteStatement(query string) bool {
-	if mysqlFileWriteRe.MatchString(query) {
+	if writesMySQLFile(query) {
 		return true
 	}
 	stripped := stripSQLLiterals(query)
@@ -141,7 +198,7 @@ func stripSQLLiterals(query string) string {
 			i = skipBlockComment(query, i)
 			b.WriteByte(' ')
 		case c == '\'' && startsEscapeString(query, i):
-			i = skipEscapeString(query, i)
+			i = skipEscapeString(query, i, '\'')
 			b.WriteByte(' ')
 		case c == '\'':
 			i = skipQuoted(query, i, '\'', '\'')
@@ -226,17 +283,18 @@ func startsEscapeString(query string, i int) bool {
 	return i == 1 || !isIdentChar(query[i-2])
 }
 
-// skipEscapeString returns the index just past the E'...' string whose opening
-// quote is at pos. Inside it a backslash escapes the next byte, so \' does not
-// close the string; a doubled quote is still an escaped quote.
-func skipEscapeString(query string, pos int) int {
+// skipEscapeString returns the index just past the string whose opening quote
+// is at pos. Inside it a backslash escapes the next byte, so \' does not close
+// the string; a doubled quote is still an escaped quote. PostgreSQL E'...'
+// strings and MySQL strings with backslash escapes both use this rule.
+func skipEscapeString(query string, pos int, quote byte) int {
 	n := len(query)
 	for i := pos + 1; i < n; {
 		switch query[i] {
 		case '\\':
 			i += 2
-		case '\'':
-			if i+1 < n && query[i+1] == '\'' {
+		case quote:
+			if i+1 < n && query[i+1] == quote {
 				i += 2
 				continue
 			}

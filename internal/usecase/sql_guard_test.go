@@ -81,6 +81,20 @@ func TestIsWriteStatement(t *testing.T) {
 		{"select into dumpfile split by comment", "SELECT 1 INTO/**/DUMPFILE 'out.bin'", true},
 		{"select into outfile in executable comment", "SELECT 1 /*!INTO OUTFILE 'out.txt'*/", true},
 		{"select into outfile in versioned comment", "SELECT 1 /*!50000INTO OUTFILE 'out.txt'*/", true},
+		{"select into outfile mixed case", "SELECT 1 Into OutFile 'out.txt'", true},
+		{"select into dumpfile lowercase", "select 1 into dumpfile 'out.bin'", true},
+		{"select into outfile split by line comment", "SELECT 1 INTO -- note\nOUTFILE 'out.txt'", true},
+		{"select into outfile in spaced executable comment", "SELECT 1 /*! INTO OUTFILE 'out.txt' */", true},
+		{"select into outfile after apostrophe in hash comment", "SELECT 1 # it's\nINTO OUTFILE 'out.txt'", true},
+		{"select into outfile after minus without space", "SELECT 1--1 INTO OUTFILE 'out.txt'", true},
+		{"select into outfile after backslash quote string", `SELECT '\'' INTO OUTFILE 'out.txt'`, true},
+		{"select into outfile without backslash escapes", `SELECT 'a\' INTO OUTFILE 'out.txt'`, true},
+		// The words alone are ordinary identifiers or literals, not file writes.
+		{"outfile column", "SELECT outfile FROM t", false},
+		{"outfile alias", "SELECT id AS outfile FROM t", false},
+		{"backticked outfile column", "SELECT `outfile` FROM t", false},
+		{"outfile string literal", "SELECT 'outfile' AS x FROM t", false},
+		{"dumpfile in postgres literal", "SELECT * FROM logs WHERE msg = 'wrote dumpfile today'", false},
 		{"outfile identifier suffix", "SELECT outfile_count FROM t", false},
 
 		// INTO inside literals, comments or identifiers is not a keyword.
