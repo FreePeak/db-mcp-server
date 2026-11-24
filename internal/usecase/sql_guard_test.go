@@ -22,6 +22,8 @@ func TestIsWriteStatement(t *testing.T) {
 		{"explain", "EXPLAIN ANALYZE SELECT * FROM t", false},
 		{"pragma", "PRAGMA table_info(users)", false},
 		{"parenthesized select", "(SELECT 1)", false},
+		{"plain with cte", "WITH x AS (SELECT 1) SELECT * FROM x", false},
+		{"plain explain select", "EXPLAIN SELECT 1", false},
 
 		// Comments must be ignored before classification.
 		{"line comment then read", "-- fetch rows\nSELECT * FROM t", false},
@@ -114,6 +116,8 @@ func TestIsWriteStatement(t *testing.T) {
 		{"stacked commit", "SELECT 1; COMMIT", true},
 		{"stacked read", "SELECT 1; SELECT 2", true},
 		{"trailing semicolon", "SELECT 1;", false},
+		{"trailing semicolon then newline", "SELECT 1;\n", false},
+		{"trailing semicolon then crlf", "SELECT 1;\r\n", false},
 		{"trailing semicolon and comment", "SELECT 1; -- done", false},
 		{"semicolon inside string literal", "SELECT ';' AS x", false},
 		{"semicolon inside dollar quote", "SELECT $$a; b$$ AS x", false},
