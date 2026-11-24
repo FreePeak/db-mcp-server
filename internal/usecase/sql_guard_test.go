@@ -128,6 +128,11 @@ func TestIsWriteStatement(t *testing.T) {
 		{"line comment ends at carriage return", "SELECT 1 --c\r; DELETE FROM t", true},
 		{"escape string backslash quote", "SELECT E'\\'' AS a; DROP TABLE victim; SELECT 1 AS b --'", true},
 		{"escape string plain read", "SELECT E'it\\'s fine' AS x", false},
+		// PostgreSQL standard strings: a backslash is an ordinary character, so
+		// a quote right after it closes the literal. These must stay reads.
+		{"standard string trailing backslash", `SELECT 'C:\' AS path`, false},
+		{"standard string backslash before concat", `SELECT 'a\' || ';' AS x`, false},
+		{"standard string trailing backslash then stacked drop", `SELECT 'C:\' AS p; DROP TABLE t`, true},
 		{"nested block comment hides stacked write", "SELECT 1 /* /* */ x ' */ ; DELETE FROM t", true},
 		{"comment does not merge tokens", "SELECT x/**/INTO newt FROM orders", true},
 		{"line comment does not merge tokens", "SELECT x--c\nINTO newt FROM orders", true},
@@ -146,5 +151,20 @@ func TestIsWriteStatement(t *testing.T) {
 				t.Fatalf("IsWriteStatement(%q) = %v, want %v", tc.query, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestIsWriteStatementMySQLBackslashGap pins the classifier's PostgreSQL
+// lexing for a payload whose quote MySQL reads differently. With the default
+// sql_mode, MySQL treats \' as an escaped quote, so the trailing DROP is a
+// second statement, but the classifier sees one string and reports a read.
+// The read_only MySQL path stays safe because the driver sends no
+// CLIENT_MULTI_STATEMENTS flag: the server rejects the payload (see
+// mysql_stacked_live_test.go). Change this expectation only together with the
+// dialect-aware classification it documents.
+func TestIsWriteStatementMySQLBackslashGap(t *testing.T) {
+	const payload = `SELECT 'x\''; DROP TABLE victim; -- '`
+	if IsWriteStatement(payload) {
+		t.Fatalf("classifier changed for %q; revisit the MySQL backslash gap and its live test", payload)
 	}
 }
