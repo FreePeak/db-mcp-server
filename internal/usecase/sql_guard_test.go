@@ -85,6 +85,26 @@ func TestIsWriteStatement(t *testing.T) {
 		{"copy from file", "COPY t FROM 'in.csv'", true},
 		{"copy query to stdout", "COPY (SELECT 1) TO STDOUT", true},
 
+		// Stacked statements: anything after a statement separator is a
+		// second statement, so the whole payload is a write for this guard.
+		{"stacked session change without write verb", "SELECT 1; SET default_transaction_read_only = off", true},
+		{"stacked commit", "SELECT 1; COMMIT", true},
+		{"stacked read", "SELECT 1; SELECT 2", true},
+		{"trailing semicolon", "SELECT 1;", false},
+		{"trailing semicolon and comment", "SELECT 1; -- done", false},
+		{"semicolon inside string literal", "SELECT ';' AS x", false},
+		{"semicolon inside dollar quote", "SELECT $$a; b$$ AS x", false},
+
+		// Lexer differentials: the guard must strip exactly what PostgreSQL
+		// treats as comments and literals, or a stacked statement hides.
+		{"dollar tag glued to identifier hides stacked write", "SELECT 1 AS x$a$; DELETE FROM t; SELECT 1 AS y$a$", true},
+		{"line comment ends at carriage return", "SELECT 1 --c\r; DELETE FROM t", true},
+		{"escape string backslash quote", "SELECT E'\\'' AS a; DROP TABLE victim; SELECT 1 AS b --'", true},
+		{"escape string plain read", "SELECT E'it\\'s fine' AS x", false},
+		{"nested block comment hides stacked write", "SELECT 1 /* /* */ x ' */ ; DELETE FROM t", true},
+		{"comment does not merge tokens", "SELECT x/**/INTO newt FROM orders", true},
+		{"line comment does not merge tokens", "SELECT x--c\nINTO newt FROM orders", true},
+
 		// Default deny for anything unrecognized.
 		{"unknown verb", "VACUUM FULL t", true},
 		{"empty", "", false},
