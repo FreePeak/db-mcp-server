@@ -279,6 +279,13 @@ The SQL check is the textual classifier in `internal/usecase/sql_guard.go`. It
 is a best-effort gate, not a parser or a sandbox, so run read-scoped clients
 against a least-privilege database user.
 
+Stdio is a trusted local mode. A stdio session carries no token, so it has no
+scope and no caller-level read-only flag: the READ ONLY transaction that a
+`db:read` grant gets on PostgreSQL and TimescaleDB applies only to
+authenticated callers. A database configured with `read_only: true` still runs
+its reads in that transaction. Give a stdio session only the database
+privileges you want the local agent to have.
+
 #### Per-agent keys (`DB_MCP_AGENT_KEYS_FILE`)
 
 Give each agent its own key, identity, scopes and database allowlist by pointing
