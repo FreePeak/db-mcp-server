@@ -53,8 +53,8 @@ func (uc *DatabaseUseCase) ExecuteExplain(ctx context.Context, dbID, statement s
 
 	// The classifier sees through the EXPLAIN prefix, so data-modifying
 	// statements are refused here exactly as in ExecuteQuery.
-	if db.IsReadOnly() && IsWriteStatement(statement) {
-		return "", fmt.Errorf("database %q is configured as read-only; write statements are not allowed via explain", dbID)
+	if readOnlyCall(ctx, db) && IsWriteStatement(statement) {
+		return "", errReadOnlyCall(dbID)
 	}
 
 	dbType, err := uc.repo.GetDatabaseType(dbID)

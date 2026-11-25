@@ -385,6 +385,30 @@ func (uc *DatabaseUseCase) ExecuteQueryMasked(ctx context.Context, dbID, query s
 	return uc.runQuery(ctx, dbID, query, params, mask, true)
 }
 
+// readOnlyCall reports whether writes must be refused for this call: the
+// database is configured read-only, or the caller's grant holds no db:write
+// or db:admin.
+func readOnlyCall(ctx context.Context, db domain.Database) bool {
+	return db.IsReadOnly() || CallerFromContext(ctx).ReadOnly
+}
+
+// errReadOnlyCall is the single refusal for a write reached in a read-only
+// call, so every entry point reports it the same way.
+func errReadOnlyCall(dbID string) error {
+	return fmt.Errorf("database %q is read-only for this call; writes are not allowed", dbID)
+}
+
+// supportsReadOnlyTx reports whether the engine can open a READ ONLY
+// transaction. Other engines keep the plain path (go-ora rejects read-only
+// transactions), so a read-only call cannot be served there.
+func supportsReadOnlyTx(dbType string) bool {
+	switch dbType {
+	case "postgres", "timescale", "timescaledb":
+		return true
+	}
+	return false
+}
+
 // runQuery is the single scan/format path behind both query entries. capRows
 // applies the database's max_rows cap to the SQL sent to the engine; audit and
 // performance tracking always record the original query text.
@@ -402,8 +426,8 @@ func (uc *DatabaseUseCase) runQuery(ctx context.Context, dbID, query string, par
 	// statement, so an agent could mutate a read_only database through it
 	// even though the execute tool refused writes. Classify the statement
 	// first and fail closed before touching the database.
-	if db.IsReadOnly() && IsWriteStatement(query) {
-		return "", fmt.Errorf("database %q is configured as read-only; write statements are not allowed via queries", dbID)
+	if readOnlyCall(ctx, db) && IsWriteStatement(query) {
+		return "", errReadOnlyCall(dbID)
 	}
 
 	// Server-side row cap: ask the engine for one row past max_rows so
@@ -436,15 +460,12 @@ func (uc *DatabaseUseCase) runQuery(ctx context.Context, dbID, query string, par
 	// the same transaction on writable connections, so a read-scoped call
 	// cannot write through a function such as setval.
 	readOnlyTx := false
-	if db.IsReadOnly() || CallerFromContext(ctx).ReadOnly {
+	if readOnlyCall(ctx, db) {
 		dbType, typeErr := uc.GetDatabaseType(dbID)
 		if typeErr != nil {
 			return "", fmt.Errorf("failed to get database type: %w", typeErr)
 		}
-		switch dbType {
-		case "postgres", "timescale", "timescaledb":
-			readOnlyTx = true
-		}
+		readOnlyTx = supportsReadOnlyTx(dbType)
 	}
 
 	// Execute query with performance tracking so the in-process tracker
@@ -720,10 +741,10 @@ func (uc *DatabaseUseCase) ExecuteStatement(ctx context.Context, dbID, statement
 	}
 
 	// Read-only enforcement: refuse any data-modifying statement when the
-	// connection was opened with read_only: true. This resolves issue #41
-	// by giving operators a per-database guardrail for production access.
-	if db.IsReadOnly() {
-		return "", fmt.Errorf("database %q is configured as read-only; write statements are not allowed", dbID)
+	// connection was opened with read_only: true (issue #41) or the caller
+	// holds no write scope.
+	if readOnlyCall(ctx, db) {
+		return "", errReadOnlyCall(dbID)
 	}
 
 	// Pre-mutation safety net: capture the rows a DELETE/UPDATE is about to
@@ -835,7 +856,19 @@ func (uc *DatabaseUseCase) ExecuteTransaction(ctx context.Context, dbID, action 
 		// Read-only enforcement: refuse write transactions when the
 		// connection was opened with read_only: true (issue #41).
 		if !readOnly && db.IsReadOnly() {
-			return "", nil, fmt.Errorf("database %q is configured as read-only; write transactions are not allowed", dbID)
+			return "", nil, errReadOnlyCall(dbID)
+		}
+		// A read-only caller always gets a READ ONLY transaction, which the
+		// engine must be able to provide.
+		if CallerFromContext(ctx).ReadOnly {
+			dbType, typeErr := uc.GetDatabaseType(dbID)
+			if typeErr != nil {
+				return "", nil, fmt.Errorf("failed to get database type: %w", typeErr)
+			}
+			if !supportsReadOnlyTx(dbType) {
+				return "", nil, fmt.Errorf("database %q (%s) cannot start a read-only transaction, which this call requires", dbID, dbType)
+			}
+			readOnly = true
 		}
 
 		tx, err := db.Begin(ctx, &domain.TxOptions{ReadOnly: readOnly})
@@ -891,8 +924,8 @@ func (uc *DatabaseUseCase) ExecuteTransaction(ctx context.Context, dbID, action 
 
 		// Defense-in-depth read-only guard for engines that do not enforce
 		// read-only transactions themselves.
-		if db.IsReadOnly() && IsWriteStatement(statement) {
-			return "", nil, fmt.Errorf("database %q is configured as read-only; write statements are not allowed inside transactions", dbID)
+		if readOnlyCall(ctx, db) && IsWriteStatement(statement) {
+			return "", nil, errReadOnlyCall(dbID)
 		}
 
 		result, err := tx.Exec(ctx, statement, params...)
