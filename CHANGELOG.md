@@ -4,8 +4,12 @@
 ## [v1.15.2] - 2026-11-25
 ### Changed (BREAKING)
 - **Multi-statement calls are refused on read-only connections and the `db:read` scope**: a call that sends more than one SQL statement (for example two SELECTs in one batch) now fails; to migrate, send one statement per call
+- **Read-only SQLite calls refuse any `;` other than a trailing one, including one inside a string literal**; pass the value as a query parameter instead.
 ### Fixed
 - Hardened read-only enforcement and input handling (see advisories once published)
+- Read-only PostgreSQL and TimescaleDB calls run as a single prepared statement inside a read-only transaction.
+- Read-only SQLite calls run on an isolated connection with writes and ATTACH disabled.
+- MySQL executable comments are classified like the statements they contain.
 
 ## [v1.15.1] - 2026-11-23
 ### Fixed
