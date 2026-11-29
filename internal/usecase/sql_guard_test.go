@@ -168,3 +168,50 @@ func TestIsWriteStatementMySQLBackslashGap(t *testing.T) {
 		t.Fatalf("classifier changed for %q; revisit the MySQL backslash gap and its live test", payload)
 	}
 }
+
+// TestIsWriteStatementExecutableComment covers MySQL executable comments
+// (/*!NNNNN ... */), whose body MySQL runs as code, next to the PostgreSQL
+// lexing that hides the whole comment.
+func TestIsWriteStatementExecutableComment(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{"versioned comment hides delete", "/*!50000 DELETE FROM t*/", true},
+		{"spaced comment hides session change", "/*! SET SESSION transaction_read_only=0 */", true},
+		{"comment hides stacked write after separator", "SELECT 1 /*!, (SELECT 1) */ ; DROP TABLE t", true},
+		{"versioned hint inside select", "SELECT 1 /*!40000 SQL_NO_CACHE */ FROM t", false},
+		{"executable comment opener inside string", "SELECT '/*!' FROM t", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsWriteStatement(tc.query); got != tc.want {
+				t.Fatalf("IsWriteStatement(%q) = %v, want %v", tc.query, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHasStatementSeparator checks a ';' that is still present after trailing
+// semicolons and whitespace are trimmed, on the raw text it is given.
+func TestHasStatementSeparator(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{"stacked delete", "SELECT 1; DELETE FROM t", true},
+		{"semicolon inside literal", "SELECT 'a;b'", true},
+		{"semicolon then comment", "SELECT 1; -- c", true},
+		{"trailing semicolon", "SELECT 1;", false},
+		{"trailing semicolons and whitespace", "SELECT 1 ;; \n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasStatementSeparator(tc.query); got != tc.want {
+				t.Fatalf("hasStatementSeparator(%q) = %v, want %v", tc.query, got, tc.want)
+			}
+		})
+	}
+}
