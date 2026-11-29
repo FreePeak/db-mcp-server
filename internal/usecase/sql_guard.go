@@ -137,8 +137,27 @@ func IsWriteStatement(query string) bool {
 	if writesMySQLFile(query) {
 		return true
 	}
-	stripped := stripSQLLiterals(query)
-	if idx := strings.IndexByte(stripped, ';'); idx >= 0 && strings.TrimSpace(stripped[idx+1:]) != "" {
+	if classifyTokens(stripSQLLiterals(query)) {
+		return true
+	}
+	if strings.Contains(query, "/*!") {
+		// MySQL runs the body of an executable comment as code, which the
+		// PostgreSQL lexing above hides. Classify both quoting readings.
+		return classifyTokens(mysqlCodeText(query, true)) || classifyTokens(mysqlCodeText(query, false))
+	}
+	return false
+}
+
+// hasStatementSeparator reports whether a ';' remains once trailing semicolons
+// and whitespace are trimmed, so some text after it is a second statement.
+func hasStatementSeparator(query string) bool {
+	return strings.Contains(strings.TrimRight(strings.TrimSpace(query), "; \t\r\n"), ";")
+}
+
+// classifyTokens reports whether SQL text, already stripped of comments and
+// literals in one of the lexer views, is a write.
+func classifyTokens(stripped string) bool {
+	if hasStatementSeparator(stripped) {
 		return true
 	}
 	tokens := sqlWordTokens(stripped)
