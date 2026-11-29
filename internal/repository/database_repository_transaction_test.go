@@ -147,6 +147,13 @@ func (stmtLogConn) Begin() (driver.Tx, error) { return stmtLogTx{}, nil }
 func (stmtLogConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return stmtLogTx{}, nil
 }
+func (c stmtLogConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.log.direct = append(c.log.direct, query)
+	if err := c.log.check(query); err != nil {
+		return nil, err
+	}
+	return driver.ResultNoRows, nil
+}
 func (c stmtLogConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.log.direct = append(c.log.direct, query)
 	if err := c.log.check(query); err != nil {
@@ -162,8 +169,11 @@ type stmtLogStmt struct {
 
 func (s stmtLogStmt) Close() error { s.log.open--; return nil }
 func (stmtLogStmt) NumInput() int  { return -1 }
-func (stmtLogStmt) Exec([]driver.Value) (driver.Result, error) {
-	return nil, errors.New("exec not used")
+func (s stmtLogStmt) Exec([]driver.Value) (driver.Result, error) {
+	if err := s.log.check(s.query); err != nil {
+		return nil, err
+	}
+	return driver.ResultNoRows, nil
 }
 func (s stmtLogStmt) Query([]driver.Value) (driver.Rows, error) {
 	if err := s.log.check(s.query); err != nil {
@@ -244,5 +254,60 @@ func TestTxAdapter_ReadOnlyQueryErrorClosesStatement(t *testing.T) {
 	}
 	if log.open != 0 {
 		t.Fatalf("statement leaked after a failed query: open=%d", log.open)
+	}
+}
+
+func TestTxAdapter_ReadOnlyExecUsesOnePreparedStatement(t *testing.T) {
+	adapter, log := newStmtLogAdapter(t)
+	ctx := context.Background()
+	tx, err := adapter.Begin(ctx, &domain.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin read-only transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if len(log.prepared) != 1 || len(log.direct) != 0 {
+		t.Fatalf("read-only exec: prepared=%v direct=%v, want exactly one prepared statement", log.prepared, log.direct)
+	}
+	if log.open != 0 {
+		t.Fatalf("statement not closed after exec: open=%d", log.open)
+	}
+}
+
+func TestTxAdapter_WritableExecIsNotPrepared(t *testing.T) {
+	adapter, log := newStmtLogAdapter(t)
+	ctx := context.Background()
+	tx, err := adapter.Begin(ctx, &domain.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if len(log.prepared) != 0 || len(log.direct) != 1 {
+		t.Fatalf("writable exec: prepared=%v direct=%v, want the plain exec path", log.prepared, log.direct)
+	}
+}
+
+func TestTxAdapter_ReadOnlyExecErrorClosesStatement(t *testing.T) {
+	adapter, log := newStmtLogAdapter(t)
+	log.failOn = "SELECT boom"
+	ctx := context.Background()
+	tx, err := adapter.Begin(ctx, &domain.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin read-only transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(ctx, "SELECT boom"); err == nil {
+		t.Fatal("expected the failing exec to return an error")
+	}
+	if log.open != 0 {
+		t.Fatalf("statement leaked after a failed exec: open=%d", log.open)
 	}
 }

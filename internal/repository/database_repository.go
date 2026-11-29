@@ -261,7 +261,7 @@ type TxAdapter struct {
 	tx       *sql.Tx
 	cancel   context.CancelFunc
 	timeout  time.Duration
-	readOnly bool // opened with TxOptions.ReadOnly; queries are prepared (see Query)
+	readOnly bool // opened with TxOptions.ReadOnly; statements are prepared (see Query, Exec)
 }
 
 // statementContext preserves cancellation for the current MCP request while
@@ -319,12 +319,28 @@ func (a *TxAdapter) Query(ctx context.Context, query string, args ...interface{}
 	return &RowsAdapter{rows: rows, cancel: cancel, stmt: stmt}, nil
 }
 
-// Exec executes a statement within the transaction
+// Exec executes a statement within the transaction. As in Query, a read-only
+// transaction prepares the statement so the server accepts exactly one.
 func (a *TxAdapter) Exec(ctx context.Context, statement string, args ...interface{}) (domain.Result, error) {
 	stmtCtx, cancel := a.statementContext(ctx)
 	defer cancel()
-	result, err := a.tx.ExecContext(stmtCtx, statement, args...)
+	if !a.readOnly {
+		result, err := a.tx.ExecContext(stmtCtx, statement, args...)
+		if err != nil {
+			return nil, err
+		}
+		return &ResultAdapter{result: result}, nil
+	}
+
+	stmt, err := a.tx.PrepareContext(stmtCtx, statement)
 	if err != nil {
+		return nil, err
+	}
+	result, err := stmt.ExecContext(stmtCtx, args...)
+	if err != nil {
+		return nil, errors.Join(err, stmt.Close())
+	}
+	if err := stmt.Close(); err != nil {
 		return nil, err
 	}
 	return &ResultAdapter{result: result}, nil

@@ -372,3 +372,44 @@ func TestRunQuery_CostGate_EstimateRunsInReadOnlyTx(t *testing.T) {
 		t.Fatalf("each read-only statement needs its own rolled-back transaction; begin=%d rollback=%d", db.beginCalls, tx.rollbackCall)
 	}
 }
+
+// TestCheckQueryCost_DollarTagStackedStatementStaysInReadOnlyTx covers a
+// stacked statement hidden behind a non-ASCII dollar tag. The literal stripper
+// does not hide it from the single-statement check, so the estimate for a
+// read-only call must run only inside the rolled-back READ ONLY transaction
+// (where the repository prepares it as one statement), never on the pool.
+func TestCheckQueryCost_DollarTagStackedStatementStaysInReadOnlyTx(t *testing.T) {
+	const stacked = "SELECT $\u00e9$'$\u00e9$; COMMIT; DELETE FROM victims; --'"
+	if strings.Contains(stripSQLLiterals(stacked), ";") {
+		t.Skip("the stripper now hides the stacked tail; the transaction boundary is still covered below")
+	}
+	tx := &costTx{plan: pgPlanCheap}
+	db := &costDB{limit: 1000, plan: pgPlanCheap, tx: tx}
+	uc := newCostUseCase(db, "postgres")
+	ctx := WithCaller(context.Background(), Caller{Principal: "reader", ReadOnly: true})
+
+	_, _ = uc.ExecuteQueryMasked(ctx, "pg1", stacked, nil, false)
+	if len(db.sent) != 0 {
+		t.Fatalf("no statement may reach the pool for a read-only caller, sent: %q", db.sent)
+	}
+	if len(tx.sent) == 0 || !strings.HasPrefix(tx.sent[0], "EXPLAIN (FORMAT JSON) ") {
+		t.Fatalf("estimate must run inside the read-only transaction, got %q", tx.sent)
+	}
+}
+
+// TestExecuteExplain_AnalyzeCostEstimateStaysInReadOnlyTx locks in that the
+// estimate behind explain analyze uses the read-only transaction for a
+// read-only caller.
+func TestExecuteExplain_AnalyzeCostEstimateStaysInReadOnlyTx(t *testing.T) {
+	tx := &costTx{plan: pgPlanCheap}
+	db := &costDB{limit: 1000, plan: pgPlanCheap, tx: tx}
+	uc := newCostUseCase(db, "postgres")
+	ctx := WithCaller(context.Background(), Caller{Principal: "reader", ReadOnly: true})
+
+	if _, err := uc.ExecuteExplain(ctx, "pg1", "SELECT 1", true); err != nil {
+		t.Fatalf("explain analyze under the limit must run, got: %v", err)
+	}
+	if len(db.sent) != 0 {
+		t.Fatalf("no statement may reach the pool for a read-only caller, sent: %q", db.sent)
+	}
+}
