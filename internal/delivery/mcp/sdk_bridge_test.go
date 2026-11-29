@@ -533,11 +533,30 @@ func (s sqliteBridgeDB) Query(ctx context.Context, query string, args ...interfa
 func (s sqliteBridgeDB) Exec(ctx context.Context, statement string, args ...interface{}) (domain.Result, error) {
 	return s.db.ExecContext(ctx, statement, args...)
 }
-func (s sqliteBridgeDB) Begin(context.Context, *domain.TxOptions) (domain.Tx, error) {
-	return nil, errors.New("transactions are not used in this test")
+
+// Begin serves the read-only transaction a db:read call on SQLite runs in.
+func (s sqliteBridgeDB) Begin(ctx context.Context, _ *domain.TxOptions) (domain.Tx, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return sqliteBridgeTx{tx: tx}, nil
 }
 func (s sqliteBridgeDB) IsReadOnly() bool { return false }
 func (s sqliteBridgeDB) MaxRows() int     { return 0 }
+
+type sqliteBridgeTx struct {
+	tx *sql.Tx
+}
+
+func (t sqliteBridgeTx) Commit() error   { return t.tx.Commit() }
+func (t sqliteBridgeTx) Rollback() error { return t.tx.Rollback() }
+func (t sqliteBridgeTx) Query(ctx context.Context, query string, args ...interface{}) (domain.Rows, error) {
+	return t.tx.QueryContext(ctx, query, args...)
+}
+func (t sqliteBridgeTx) Exec(ctx context.Context, statement string, args ...interface{}) (domain.Result, error) {
+	return t.tx.ExecContext(ctx, statement, args...)
+}
 
 // sqliteBridgeRepo serves one database for every ID.
 type sqliteBridgeRepo struct {

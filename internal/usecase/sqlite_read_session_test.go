@@ -54,9 +54,20 @@ func sqSetup(t *testing.T) *sqFixture {
 		}
 	}
 
+	// The read_only target gets its own copy: a mode=ro and a read-write pool on
+	// one file in one process made writes on the writable pool fail intermittently.
+	roPath := filepath.Join(dir, "ro.db")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("copy fixture: %v", err)
+	}
+	if err := os.WriteFile(roPath, data, 0o600); err != nil {
+		t.Fatalf("copy fixture: %v", err)
+	}
+
 	if err := dbtools.InitDatabase(&dbtools.Config{Connections: []db.DatabaseConnectionConfig{
 		{ID: sqMain, Type: "sqlite", DatabasePath: path, UseModerncDriver: true},
-		{ID: sqRO, Type: "sqlite", DatabasePath: path, UseModerncDriver: true, ReadOnly: true},
+		{ID: sqRO, Type: "sqlite", DatabasePath: roPath, UseModerncDriver: true, ReadOnly: true},
 	}}); err != nil {
 		t.Fatalf("InitDatabase: %v", err)
 	}
