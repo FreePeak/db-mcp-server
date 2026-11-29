@@ -311,3 +311,91 @@ func TestTxAdapter_ReadOnlyExecErrorClosesStatement(t *testing.T) {
 		t.Fatalf("statement leaked after a failed exec: open=%d", log.open)
 	}
 }
+
+// releaseCountingDB records how a read-only transaction was opened and how
+// often its release ran, delegating to a real database.
+type releaseCountingDB struct {
+	db.Database
+	readOnlyBegins int
+	releases       int
+}
+
+func (d *releaseCountingDB) BeginReadOnly(ctx context.Context) (*sql.Tx, func() error, error) {
+	tx, release, err := d.Database.BeginReadOnly(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	d.readOnlyBegins++
+	return tx, func() error { d.releases++; return release() }, nil
+}
+
+func newReleaseCountingAdapter(t *testing.T) (*DatabaseAdapter, *releaseCountingDB) {
+	t.Helper()
+	raw, err := db.NewDatabase(db.Config{
+		Type:             "sqlite",
+		DatabasePath:     filepath.Join(t.TempDir(), "release.db"),
+		UseModerncDriver: true,
+	})
+	if err != nil {
+		t.Fatalf("create sqlite database: %v", err)
+	}
+	if err := raw.Connect(); err != nil {
+		t.Fatalf("connect sqlite database: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	if _, err := raw.Exec(context.Background(), "CREATE TABLE t (id INTEGER)"); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	counting := &releaseCountingDB{Database: raw}
+	return &DatabaseAdapter{db: counting}, counting
+}
+
+func TestDatabaseAdapter_ReadOnlyBeginUsesIsolatedSessionAndReleasesOnce(t *testing.T) {
+	ctx := context.Background()
+	for name, finish := range map[string]func(domain.Tx) error{
+		"commit":   func(tx domain.Tx) error { return tx.Commit() },
+		"rollback": func(tx domain.Tx) error { return tx.Rollback() },
+		"rollback twice": func(tx domain.Tx) error {
+			err := tx.Rollback()
+			_ = tx.Rollback() // a repeated call must not release again
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			adapter, counting := newReleaseCountingAdapter(t)
+			tx, err := adapter.Begin(ctx, &domain.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			if counting.readOnlyBegins != 1 {
+				t.Fatalf("BeginReadOnly calls = %d, want 1", counting.readOnlyBegins)
+			}
+			if _, err := tx.Exec(ctx, "DELETE FROM t"); err == nil {
+				t.Error("write succeeded in a read-only transaction")
+			}
+			if counting.releases != 0 {
+				t.Fatalf("released before the transaction ended")
+			}
+			if err := finish(tx); err != nil {
+				t.Fatalf("finish: %v", err)
+			}
+			if counting.releases != 1 {
+				t.Fatalf("release calls = %d, want exactly 1", counting.releases)
+			}
+		})
+	}
+}
+
+func TestDatabaseAdapter_WritableBeginDoesNotUseReadOnlySession(t *testing.T) {
+	adapter, counting := newReleaseCountingAdapter(t)
+	tx, err := adapter.Begin(context.Background(), &domain.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if counting.readOnlyBegins != 0 || counting.releases != 0 {
+		t.Fatalf("writable begin used the read-only session: begins=%d releases=%d", counting.readOnlyBegins, counting.releases)
+	}
+}

@@ -164,6 +164,11 @@ func (m *MockDB) BeginTx(_ context.Context, _ *sql.TxOptions) (*sql.Tx, error) {
 	return nil, nil
 }
 
+// BeginReadOnly implements db.Database.BeginReadOnly
+func (m *MockDB) BeginReadOnly(_ context.Context) (*sql.Tx, func() error, error) {
+	return nil, func() error { return nil }, nil
+}
+
 // Prepare implements db.Database.Prepare
 func (m *MockDB) Prepare(_ context.Context, _ string) (*sql.Stmt, error) {
 	return nil, nil

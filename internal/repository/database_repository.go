@@ -114,12 +114,25 @@ func (a *DatabaseAdapter) Begin(ctx context.Context, opts *domain.TxOptions) (do
 	}
 
 	txCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	tx, err := a.db.BeginTx(txCtx, txOpts)
+	tx, release, err := a.beginTx(txCtx, txOpts)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	return &TxAdapter{tx: tx, cancel: cancel, timeout: a.queryTimeout(), readOnly: txOpts.ReadOnly}, nil
+	return &TxAdapter{tx: tx, cancel: cancel, release: release, timeout: a.queryTimeout(), readOnly: txOpts.ReadOnly}, nil
+}
+
+// beginTx opens the transaction. A read-only one runs in the engine's own
+// read-only session when the database provides one (SQLite pins and locks down
+// a connection); release, when set, must run once the transaction has ended.
+func (a *DatabaseAdapter) beginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, func() error, error) {
+	if r, ok := a.db.(interface {
+		BeginReadOnly(ctx context.Context) (*sql.Tx, func() error, error)
+	}); ok && opts.ReadOnly {
+		return r.BeginReadOnly(ctx)
+	}
+	tx, err := a.db.BeginTx(ctx, opts)
+	return tx, nil, err
 }
 
 func (a *DatabaseAdapter) queryTimeout() time.Duration {
@@ -260,6 +273,7 @@ func (a *ResultAdapter) LastInsertId() (int64, error) {
 type TxAdapter struct {
 	tx       *sql.Tx
 	cancel   context.CancelFunc
+	release  func() error // ends the read-only session; run once after Commit or Rollback
 	timeout  time.Duration
 	readOnly bool // opened with TxOptions.ReadOnly; statements are prepared (see Query, Exec)
 }
@@ -276,16 +290,21 @@ func (a *TxAdapter) statementContext(ctx context.Context) (context.Context, cont
 
 // Commit commits the transaction and releases its lifetime context.
 func (a *TxAdapter) Commit() error {
-	err := a.tx.Commit()
-	if a.cancel != nil {
-		a.cancel()
-	}
-	return err
+	return a.end(a.tx.Commit())
 }
 
 // Rollback rolls back the transaction and releases its lifetime context.
 func (a *TxAdapter) Rollback() error {
-	err := a.tx.Rollback()
+	return a.end(a.tx.Rollback())
+}
+
+// end releases what the transaction held, whether it ended cleanly or not:
+// the read-only session (once) and the lifetime context.
+func (a *TxAdapter) end(err error) error {
+	if release := a.release; release != nil {
+		a.release = nil
+		err = errors.Join(err, release())
+	}
 	if a.cancel != nil {
 		a.cancel()
 	}

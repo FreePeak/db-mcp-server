@@ -403,10 +403,34 @@ func errReadOnlyCall(dbID string) error {
 // transactions), so a read-only call cannot be served there.
 func supportsReadOnlyTx(dbType string) bool {
 	switch dbType {
-	case "postgres", "timescale", "timescaledb":
+	case "postgres", "timescale", "timescaledb", "sqlite", "sqlite3":
 		return true
 	}
 	return false
+}
+
+// errStackedReadOnly refuses a read-only SQLite call whose text holds more
+// than one statement. The driver runs a whole multi-statement string, so this
+// check on the raw text, not on a lexed view, is what keeps a stacked write or
+// PRAGMA out of the session.
+func errStackedReadOnly(dbID string) error {
+	return fmt.Errorf("%w; SQLite accepts one statement per read-only call, so remove the extra statements and bind values as parameters instead of embedding ';' in the text", errReadOnlyCall(dbID))
+}
+
+// checkSingleStatement refuses a read-only call whose raw text stacks
+// statements on SQLite. Other engines enforce one statement themselves.
+func (uc *DatabaseUseCase) checkSingleStatement(ctx context.Context, dbID string, db domain.Database, query string) error {
+	if !readOnlyCall(ctx, db) || !hasStatementSeparator(query) {
+		return nil
+	}
+	dbType, err := uc.GetDatabaseType(dbID)
+	if err != nil {
+		return fmt.Errorf("failed to get database type: %w", err)
+	}
+	if dbType == "sqlite" || dbType == "sqlite3" {
+		return errStackedReadOnly(dbID)
+	}
+	return nil
 }
 
 // readOnlyTx reports whether a query on dbID runs inside a READ ONLY
@@ -442,6 +466,9 @@ func (uc *DatabaseUseCase) runQuery(ctx context.Context, dbID, query string, par
 	// first and fail closed before touching the database.
 	if readOnlyCall(ctx, db) && IsWriteStatement(query) {
 		return "", errReadOnlyCall(dbID)
+	}
+	if err := uc.checkSingleStatement(ctx, dbID, db, query); err != nil {
+		return "", err
 	}
 
 	// Server-side row cap: ask the engine for one row past max_rows so
@@ -937,6 +964,9 @@ func (uc *DatabaseUseCase) ExecuteTransaction(ctx context.Context, dbID, action 
 		// read-only transactions themselves.
 		if readOnlyCall(ctx, db) && IsWriteStatement(statement) {
 			return "", nil, errReadOnlyCall(dbID)
+		}
+		if err := uc.checkSingleStatement(ctx, dbID, db, statement); err != nil {
+			return "", nil, err
 		}
 
 		result, err := tx.Exec(ctx, statement, params...)
