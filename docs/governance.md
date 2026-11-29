@@ -293,6 +293,14 @@ settings are session defaults, not a security boundary on their own. The
 strong control is a database account that has only the SELECT privileges the
 agent needs.
 
+### Least-privilege database roles
+
+- Map read-only users and `db:read` tokens to a database role with no write,
+  EXECUTE or FILE privileges.
+- The text classifier is a best-effort guardrail, not a sandbox. Do not rely on
+  it as the only control.
+- Keep MySQL `multiStatements` off.
+
 ## PII masking
 
 Two settings mask query results before they leave the server: column rules
