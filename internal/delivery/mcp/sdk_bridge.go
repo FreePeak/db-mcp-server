@@ -320,6 +320,8 @@ func callerFromRequest(request *sdkmcp.CallToolRequest) usecase.Caller {
 	var caller usecase.Caller
 	if request.Extra != nil && request.Extra.TokenInfo != nil {
 		caller.Principal = request.Extra.TokenInfo.UserID
+		scopes := request.Extra.TokenInfo.Scopes
+		caller.ReadOnly = !slices.Contains(scopes, scopeWrite) && !slices.Contains(scopes, scopeAdmin)
 		if limit, ok := request.Extra.TokenInfo.Extra["max_query_cost"].(float64); ok {
 			caller.MaxQueryCost = limit
 		}

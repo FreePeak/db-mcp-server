@@ -36,7 +36,7 @@ func rowCappedQuery(dbType, query string, limit int) string {
 	if body == "" {
 		return query
 	}
-	// stripSQLLiterals does not model backslash escapes, MySQL '#' comments or
+	// stripSQLLiterals does not model MySQL backslash escapes, '#' comments or
 	// MySQL '/*!' executable comments, so a bound hidden behind one of them
 	// would go unseen and a second LIMIT would be appended. Leave such SQL
 	// unchanged; client-side truncation still applies.

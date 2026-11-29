@@ -10,6 +10,7 @@ import (
 
 	"github.com/FreePeak/cortex/pkg/server"
 	cortextools "github.com/FreePeak/cortex/pkg/tools"
+	"github.com/lib/pq"
 )
 
 // validIdentifier matches valid SQL identifiers
@@ -29,9 +30,24 @@ func sanitizeIdentifier(identifier string) string {
 	return "\"" + strings.ReplaceAll(identifier, "\"", "\"\"") + "\""
 }
 
-// sanitizeStringLiteral escapes a string literal by replacing ' with ”
-func sanitizeStringLiteral(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
+// quoteRelation quotes a table or view name, which may be schema-qualified,
+// one part at a time so that user input cannot end the identifier.
+func quoteRelation(name string) string {
+	parts := strings.Split(name, ".")
+	for i, part := range parts {
+		parts[i] = sanitizeIdentifier(part)
+	}
+	return strings.Join(parts, ".")
+}
+
+// checkSQLFragment rejects an expression parameter that could end the statement
+// or comment out the rest of it. Expression parameters are raw SQL by contract,
+// so only statement and comment boundaries are fenced here.
+func checkSQLFragment(name, value string) error {
+	if strings.ContainsAny(value, ";") || strings.Contains(value, "--") || strings.Contains(value, "/*") {
+		return fmt.Errorf("%s must be a SQL expression without ';', '--' or '/*'", name)
+	}
+	return nil
 }
 
 // TimescaleDBTool implements a tool for TimescaleDB operations
@@ -851,7 +867,7 @@ func (t *TimescaleDBTool) handleEnableCompression(ctx context.Context, request s
 	}
 
 	// Build the SQL statement to enable compression
-	sql := fmt.Sprintf("ALTER TABLE %s SET (timescaledb.compress = true)", targetTable)
+	sql := fmt.Sprintf("ALTER TABLE %s SET (timescaledb.compress = true)", quoteRelation(targetTable))
 
 	// Execute the statement
 	_, err = useCase.ExecuteStatement(ctx, dbID, sql, nil)
@@ -863,7 +879,7 @@ func (t *TimescaleDBTool) handleEnableCompression(ctx context.Context, request s
 	// If interval is specified, add compression policy
 	if afterInterval != "" {
 		// Build the SQL statement for compression policy
-		policySQL := fmt.Sprintf("SELECT add_compression_policy('%s', INTERVAL '%s')", targetTable, afterInterval)
+		policySQL := fmt.Sprintf("SELECT add_compression_policy(%s, INTERVAL %s)", pq.QuoteLiteral(targetTable), pq.QuoteLiteral(afterInterval))
 
 		// Execute the statement
 		_, err = useCase.ExecuteStatement(ctx, dbID, policySQL, nil)
@@ -901,8 +917,8 @@ func (t *TimescaleDBTool) handleDisableCompression(ctx context.Context, request 
 
 	// First, find and remove any existing compression policy
 	policyQuery := fmt.Sprintf(
-		"SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = '%s' AND proc_name = 'policy_compression'",
-		targetTable,
+		"SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = %s AND proc_name = 'policy_compression'",
+		pq.QuoteLiteral(targetTable),
 	)
 
 	policyResult, err := useCase.ExecuteStatement(ctx, dbID, policyQuery, nil)
@@ -930,7 +946,7 @@ func (t *TimescaleDBTool) handleDisableCompression(ctx context.Context, request 
 	}
 
 	// Build the SQL statement to disable compression
-	sql := fmt.Sprintf("ALTER TABLE %s SET (timescaledb.compress = false)", targetTable)
+	sql := fmt.Sprintf("ALTER TABLE %s SET (timescaledb.compress = false)", quoteRelation(targetTable))
 
 	// Execute the statement
 	_, err = useCase.ExecuteStatement(ctx, dbID, sql, nil)
@@ -972,8 +988,8 @@ func (t *TimescaleDBTool) handleAddCompressionPolicy(ctx context.Context, reques
 
 	// First, check if compression is enabled
 	compressionQuery := fmt.Sprintf(
-		"SELECT compress FROM timescaledb_information.hypertables WHERE hypertable_name = '%s'",
-		targetTable,
+		"SELECT compress FROM timescaledb_information.hypertables WHERE hypertable_name = %s",
+		pq.QuoteLiteral(targetTable),
 	)
 
 	compressionResult, err := useCase.ExecuteStatement(ctx, dbID, compressionQuery, nil)
@@ -998,7 +1014,7 @@ func (t *TimescaleDBTool) handleAddCompressionPolicy(ctx context.Context, reques
 
 	// If compression isn't enabled, enable it first
 	if !isCompressed {
-		enableSQL := fmt.Sprintf("ALTER TABLE %s SET (timescaledb.compress = true)", targetTable)
+		enableSQL := fmt.Sprintf("ALTER TABLE %s SET (timescaledb.compress = true)", quoteRelation(targetTable))
 		_, err = useCase.ExecuteStatement(ctx, dbID, enableSQL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to enable compression: %w", err)
@@ -1007,14 +1023,14 @@ func (t *TimescaleDBTool) handleAddCompressionPolicy(ctx context.Context, reques
 
 	// Build the compression policy SQL
 	var policyQueryBuilder strings.Builder
-	policyQueryBuilder.WriteString(fmt.Sprintf("SELECT add_compression_policy('%s', INTERVAL '%s'", targetTable, interval))
+	policyQueryBuilder.WriteString(fmt.Sprintf("SELECT add_compression_policy(%s, INTERVAL %s", pq.QuoteLiteral(targetTable), pq.QuoteLiteral(interval)))
 
 	if segmentBy != "" {
-		policyQueryBuilder.WriteString(fmt.Sprintf(", segmentby => '%s'", segmentBy))
+		policyQueryBuilder.WriteString(fmt.Sprintf(", segmentby => %s", pq.QuoteLiteral(segmentBy)))
 	}
 
 	if orderBy != "" {
-		policyQueryBuilder.WriteString(fmt.Sprintf(", orderby => '%s'", orderBy))
+		policyQueryBuilder.WriteString(fmt.Sprintf(", orderby => %s", pq.QuoteLiteral(orderBy)))
 	}
 
 	policyQueryBuilder.WriteString(")")
@@ -1050,8 +1066,8 @@ func (t *TimescaleDBTool) handleRemoveCompressionPolicy(ctx context.Context, req
 
 	// Find the policy ID
 	policyQuery := fmt.Sprintf(
-		"SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = '%s' AND proc_name = 'policy_compression'",
-		targetTable,
+		"SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = %s AND proc_name = 'policy_compression'",
+		pq.QuoteLiteral(targetTable),
 	)
 
 	policyResult, err := useCase.ExecuteStatement(ctx, dbID, policyQuery, nil)
@@ -1124,9 +1140,9 @@ func (t *TimescaleDBTool) handleGetCompressionSettings(ctx context.Context, requ
 		FROM timescaledb_information.compression_settings cs
 		LEFT JOIN timescaledb_information.jobs j
 			ON j.hypertable_name = cs.hypertable_name AND j.proc_name = 'policy_compression'
-		WHERE cs.hypertable_name = '%s'
+		WHERE cs.hypertable_name = %s
 		ORDER BY cs.segmentby_column_index NULLS LAST, cs.orderby_column_index NULLS LAST
-	`, targetTable)
+	`, pq.QuoteLiteral(targetTable))
 
 	result, err := useCase.ExecuteQuery(ctx, dbID, sql, nil)
 	if err != nil {
@@ -1162,7 +1178,7 @@ func (t *TimescaleDBTool) handleAddRetentionPolicy(ctx context.Context, request 
 	}
 
 	// Build the SQL statement to add a retention policy
-	sql := fmt.Sprintf("SELECT add_retention_policy('%s', INTERVAL '%s')", targetTable, retentionInterval)
+	sql := fmt.Sprintf("SELECT add_retention_policy(%s, INTERVAL %s)", pq.QuoteLiteral(targetTable), pq.QuoteLiteral(retentionInterval))
 
 	// Execute the statement
 	result, err := useCase.ExecuteStatement(ctx, dbID, sql, nil)
@@ -1196,8 +1212,8 @@ func (t *TimescaleDBTool) handleRemoveRetentionPolicy(ctx context.Context, reque
 
 	// First, find the policy job ID
 	findPolicySQL := fmt.Sprintf(
-		"SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = '%s' AND proc_name = 'policy_retention'",
-		targetTable,
+		"SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = %s AND proc_name = 'policy_retention'",
+		pq.QuoteLiteral(targetTable),
 	)
 
 	// Execute the statement to find the policy
@@ -1215,8 +1231,8 @@ func (t *TimescaleDBTool) handleRemoveRetentionPolicy(ctx context.Context, reque
 
 	// Now remove the policy - assuming we received a JSON array with the job_id
 	removeSQL := fmt.Sprintf(
-		"SELECT remove_retention_policy((SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = '%s' AND proc_name = 'policy_retention' LIMIT 1))",
-		targetTable,
+		"SELECT remove_retention_policy((SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_name = %s AND proc_name = 'policy_retention' LIMIT 1))",
+		pq.QuoteLiteral(targetTable),
 	)
 
 	// Execute the statement to remove the policy
@@ -1256,12 +1272,12 @@ func (t *TimescaleDBTool) handleGetRetentionPolicy(ctx context.Context, request 
 	// lives on the jobs view; job_stats no longer carries it.
 	sql := fmt.Sprintf(`
 		SELECT
-			'%s' as hypertable_name,
+			%s as hypertable_name,
 			j.schedule_interval as retention_interval,
 			CASE WHEN j.job_id IS NOT NULL THEN true ELSE false END as retention_enabled
 		FROM timescaledb_information.jobs j
-		WHERE j.hypertable_name = '%s' AND j.proc_name = 'policy_retention'
-	`, targetTable, targetTable)
+		WHERE j.hypertable_name = %s AND j.proc_name = 'policy_retention'
+	`, pq.QuoteLiteral(targetTable), pq.QuoteLiteral(targetTable))
 
 	// ExecuteQuery rather than ExecuteStatement: this is a pure SELECT and
 	// must stay available on read_only databases.
@@ -1357,6 +1373,17 @@ func buildTimeSeriesQuerySQL(params map[string]interface{}) (string, error) {
 	orderBy := getStringParam(params, "order_by")
 	windowFunctions := getStringParam(params, "window_functions")
 	limitStr := getStringParam(params, "limit")
+	for _, fragment := range []struct{ name, value string }{
+		{"aggregations", aggregations},
+		{"where_condition", whereCondition},
+		{"group_by", groupBy},
+		{"order_by", orderBy},
+		{"window_functions", windowFunctions},
+	} {
+		if err := checkSQLFragment(fragment.name, fragment.value); err != nil {
+			return "", err
+		}
+	}
 
 	// Set default values for optional parameters
 	if aggregations == "" {
@@ -1366,7 +1393,7 @@ func buildTimeSeriesQuerySQL(params map[string]interface{}) (string, error) {
 	// Build WHERE clause
 	whereClause := ""
 	if startTimeStr != "" && endTimeStr != "" {
-		whereClause = fmt.Sprintf("%s BETWEEN '%s' AND '%s'", timeColumn, startTimeStr, endTimeStr)
+		whereClause = fmt.Sprintf("%s BETWEEN %s AND %s", sanitizeIdentifier(timeColumn), pq.QuoteLiteral(startTimeStr), pq.QuoteLiteral(endTimeStr))
 		if whereCondition != "" {
 			whereClause = fmt.Sprintf("%s AND %s", whereClause, whereCondition)
 		}
@@ -1402,7 +1429,7 @@ func buildTimeSeriesQuerySQL(params map[string]interface{}) (string, error) {
 		// Simple query without window functions
 		sql = fmt.Sprintf(`
 			SELECT 
-				time_bucket('%s', %s) as time_bucket,
+				time_bucket(%s, %s) as time_bucket,
 				%s
 			FROM 
 				%s
@@ -1413,7 +1440,7 @@ func buildTimeSeriesQuerySQL(params map[string]interface{}) (string, error) {
 			ORDER BY 
 				%s
 			LIMIT %d
-		`, bucketInterval, timeColumn, aggregations, targetTable, whereClause, groupBy, orderBy, limit)
+		`, pq.QuoteLiteral(bucketInterval), sanitizeIdentifier(timeColumn), aggregations, quoteRelation(targetTable), whereClause, groupBy, orderBy, limit)
 	} else {
 		// Query with window functions - need to use a subquery
 		sql = fmt.Sprintf(`
@@ -1423,7 +1450,7 @@ func buildTimeSeriesQuerySQL(params map[string]interface{}) (string, error) {
 				%s
 			FROM (
 				SELECT 
-					time_bucket('%s', %s) as time_bucket,
+					time_bucket(%s, %s) as time_bucket,
 					%s
 				FROM 
 					%s
@@ -1437,7 +1464,7 @@ func buildTimeSeriesQuerySQL(params map[string]interface{}) (string, error) {
 			ORDER BY 
 				%s
 			LIMIT %d
-		`, aggregations, windowFunctions, bucketInterval, timeColumn, aggregations, targetTable, whereClause, groupBy, orderBy, orderBy, limit)
+		`, aggregations, windowFunctions, pq.QuoteLiteral(bucketInterval), sanitizeIdentifier(timeColumn), aggregations, quoteRelation(targetTable), whereClause, groupBy, orderBy, orderBy, limit)
 	}
 
 	return sql, nil
@@ -1465,9 +1492,10 @@ func buildTimeSeriesAnalyzeSQL(params map[string]interface{}) (string, error) {
 	// Build WHERE clause
 	whereClause := ""
 	if startTimeStr != "" && endTimeStr != "" {
-		whereClause = fmt.Sprintf("WHERE %s BETWEEN '%s' AND '%s'", timeColumn, startTimeStr, endTimeStr)
+		whereClause = fmt.Sprintf("WHERE %s BETWEEN %s AND %s", sanitizeIdentifier(timeColumn), pq.QuoteLiteral(startTimeStr), pq.QuoteLiteral(endTimeStr))
 	}
 
+	col := sanitizeIdentifier(timeColumn)
 	// Build the SQL query for basic time series analysis
 	sql := fmt.Sprintf(`
 		SELECT 
@@ -1479,7 +1507,7 @@ func buildTimeSeriesAnalyzeSQL(params map[string]interface{}) (string, error) {
 		FROM 
 			%s
 		%s
-	`, timeColumn, timeColumn, timeColumn, timeColumn, timeColumn, targetTable, whereClause)
+	`, col, col, col, col, col, quoteRelation(targetTable), whereClause)
 
 	return sql, nil
 }
@@ -1538,6 +1566,12 @@ func (t *TimescaleDBTool) handleCreateContinuousAggregate(ctx context.Context, r
 	refreshInterval := getStringParam(request.Parameters, "refresh_interval")
 
 	// Parse aggregations from comma-separated string
+	if err := checkSQLFragment("aggregations", aggregationsStr); err != nil {
+		return nil, err
+	}
+	if err := checkSQLFragment("where_condition", whereCondition); err != nil {
+		return nil, err
+	}
 	var aggregationsParts []string
 	if aggregationsStr != "" {
 		aggregationsParts = strings.Split(aggregationsStr, ",")
@@ -1549,11 +1583,11 @@ func (t *TimescaleDBTool) handleCreateContinuousAggregate(ctx context.Context, r
 	// Build the SQL statement to create a continuous aggregate
 	var builder strings.Builder
 	builder.WriteString("CREATE MATERIALIZED VIEW ")
-	builder.WriteString(viewName)
-	builder.WriteString("\nAS SELECT\n    time_bucket('")
-	builder.WriteString(bucketInterval)
-	builder.WriteString("', ")
-	builder.WriteString(timeColumn)
+	builder.WriteString(quoteRelation(viewName))
+	builder.WriteString("\nAS SELECT\n    time_bucket(")
+	builder.WriteString(pq.QuoteLiteral(bucketInterval))
+	builder.WriteString(", ")
+	builder.WriteString(sanitizeIdentifier(timeColumn))
 	builder.WriteString(") AS time_bucket")
 
 	// Add aggregations
@@ -1564,7 +1598,7 @@ func (t *TimescaleDBTool) handleCreateContinuousAggregate(ctx context.Context, r
 
 	// Add FROM clause
 	builder.WriteString("\nFROM ")
-	builder.WriteString(sourceTable)
+	builder.WriteString(quoteRelation(sourceTable))
 
 	// Add WHERE clause if specified
 	if whereCondition != "" {
@@ -1590,7 +1624,7 @@ func (t *TimescaleDBTool) handleCreateContinuousAggregate(ctx context.Context, r
 
 	// Add refresh policy if requested
 	if refreshPolicy && refreshInterval != "" {
-		policySQL := fmt.Sprintf("SELECT add_continuous_aggregate_policy('%s', start_offset => INTERVAL '1 week', end_offset => INTERVAL '1 hour', schedule_interval => INTERVAL '%s')", viewName, refreshInterval)
+		policySQL := fmt.Sprintf("SELECT add_continuous_aggregate_policy(%s, start_offset => INTERVAL '1 week', end_offset => INTERVAL '1 hour', schedule_interval => INTERVAL %s)", pq.QuoteLiteral(viewName), pq.QuoteLiteral(refreshInterval))
 		_, err := useCase.ExecuteStatement(ctx, dbID, policySQL, nil)
 		if err != nil {
 			return map[string]interface{}{
@@ -1620,10 +1654,10 @@ func (t *TimescaleDBTool) handleRefreshContinuousAggregate(ctx context.Context, 
 	// Build the SQL statement to refresh a continuous aggregate
 	var sql string
 	if startTimeStr != "" && endTimeStr != "" {
-		sql = fmt.Sprintf("CALL refresh_continuous_aggregate('%s', '%s', '%s')",
-			viewName, startTimeStr, endTimeStr)
+		sql = fmt.Sprintf("CALL refresh_continuous_aggregate(%s, %s, %s)",
+			pq.QuoteLiteral(viewName), pq.QuoteLiteral(startTimeStr), pq.QuoteLiteral(endTimeStr))
 	} else {
-		sql = fmt.Sprintf("CALL refresh_continuous_aggregate('%s', NULL, NULL)", viewName)
+		sql = fmt.Sprintf("CALL refresh_continuous_aggregate(%s, NULL, NULL)", pq.QuoteLiteral(viewName))
 	}
 
 	// Execute the statement
@@ -1649,7 +1683,7 @@ func (t *TimescaleDBTool) handleDropContinuousAggregate(ctx context.Context, req
 	cascade := getBoolParam(request.Parameters, "cascade")
 
 	// Build the SQL statement to drop a continuous aggregate
-	sql := fmt.Sprintf("DROP MATERIALIZED VIEW %s", viewName)
+	sql := fmt.Sprintf("DROP MATERIALIZED VIEW %s", quoteRelation(viewName))
 
 	if cascade {
 		sql += " CASCADE"
@@ -1742,8 +1776,8 @@ func (t *TimescaleDBTool) handleGetContinuousAggregateInfo(ctx context.Context, 
 			materialization_hypertable_name AS storage_table,
 			view_definition
 		FROM timescaledb_information.continuous_aggregates
-		WHERE view_name = '%s'
-	`, viewName)
+		WHERE view_name = %s
+	`, pq.QuoteLiteral(viewName))
 
 	// ExecuteQuery rather than ExecuteStatement: this is a pure SELECT and
 	// must stay available on read_only databases.
@@ -1792,8 +1826,8 @@ func (t *TimescaleDBTool) handleAddContinuousAggregatePolicy(ctx context.Context
 	}
 
 	// Build the SQL statement to add a continuous aggregate policy
-	sql := fmt.Sprintf("SELECT add_continuous_aggregate_policy('%s', start_offset => INTERVAL '%s', end_offset => INTERVAL '%s', schedule_interval => INTERVAL '%s')",
-		viewName, startOffset, endOffset, scheduleInterval)
+	sql := fmt.Sprintf("SELECT add_continuous_aggregate_policy(%s, start_offset => INTERVAL %s, end_offset => INTERVAL %s, schedule_interval => INTERVAL %s)",
+		pq.QuoteLiteral(viewName), pq.QuoteLiteral(startOffset), pq.QuoteLiteral(endOffset), pq.QuoteLiteral(scheduleInterval))
 
 	// Execute the statement
 	_, err = useCase.ExecuteStatement(ctx, dbID, sql, nil)
@@ -1825,7 +1859,7 @@ func (t *TimescaleDBTool) handleRemoveContinuousAggregatePolicy(ctx context.Cont
 	}
 
 	// Build the SQL statement to remove a continuous aggregate policy
-	sql := fmt.Sprintf("SELECT remove_continuous_aggregate_policy('%s')", viewName)
+	sql := fmt.Sprintf("SELECT remove_continuous_aggregate_policy(%s)", pq.QuoteLiteral(viewName))
 
 	// Execute the statement
 	_, err = useCase.ExecuteStatement(ctx, dbID, sql, nil)
@@ -1859,14 +1893,14 @@ func buildCreateHypertableSQL(table, timeColumn, chunkTimeInterval, partitioning
 	var args []string
 
 	// Add required arguments: table name and time column (identifiers, not string literals)
-	args = append(args, sanitizeIdentifier(table))
+	args = append(args, quoteRelation(table))
 	args = append(args, sanitizeIdentifier(timeColumn))
 
 	// Build optional parameters
 	var options []string
 
 	if chunkTimeInterval != "" {
-		options = append(options, fmt.Sprintf("chunk_time_interval => interval '%s'", sanitizeStringLiteral(chunkTimeInterval)))
+		options = append(options, fmt.Sprintf("chunk_time_interval => interval %s", pq.QuoteLiteral(chunkTimeInterval)))
 	}
 
 	if partitioningColumn != "" {

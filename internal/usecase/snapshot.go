@@ -209,6 +209,9 @@ func (uc *DatabaseUseCase) RollbackSnapshot(ctx context.Context, dbID, snapshotI
 	if err != nil {
 		return "", fmt.Errorf("failed to get database: %w", err)
 	}
+	if readOnlyCall(ctx, db) {
+		return "", errReadOnlyCall(dbID)
+	}
 	snap, ok := uc.snapshots.get(dbID, snapshotID)
 	if !ok {
 		return "", fmt.Errorf("unknown snapshot %q for database %q", snapshotID, dbID)

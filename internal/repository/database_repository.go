@@ -4,6 +4,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/FreePeak/db-mcp-server/internal/domain"
@@ -113,12 +114,25 @@ func (a *DatabaseAdapter) Begin(ctx context.Context, opts *domain.TxOptions) (do
 	}
 
 	txCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	tx, err := a.db.BeginTx(txCtx, txOpts)
+	tx, release, err := a.beginTx(txCtx, txOpts)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	return &TxAdapter{tx: tx, cancel: cancel, timeout: a.queryTimeout()}, nil
+	return &TxAdapter{tx: tx, cancel: cancel, release: release, timeout: a.queryTimeout(), readOnly: txOpts.ReadOnly}, nil
+}
+
+// beginTx opens the transaction. A read-only one runs in the engine's own
+// read-only session when the database provides one (SQLite pins and locks down
+// a connection); release, when set, must run once the transaction has ended.
+func (a *DatabaseAdapter) beginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, func() error, error) {
+	if r, ok := a.db.(interface {
+		BeginReadOnly(ctx context.Context) (*sql.Tx, func() error, error)
+	}); ok && opts.ReadOnly {
+		return r.BeginReadOnly(ctx)
+	}
+	tx, err := a.db.BeginTx(ctx, opts)
+	return tx, nil, err
 }
 
 func (a *DatabaseAdapter) queryTimeout() time.Duration {
@@ -203,11 +217,17 @@ func (a *DatabaseAdapter) HealthStats() map[string]interface{} {
 type RowsAdapter struct {
 	rows   *sql.Rows
 	cancel context.CancelFunc // set when a statement timeout wraps the query context
+	stmt   *sql.Stmt          // set when the query was prepared; closed with the rows
 }
 
-// Close closes the rows
+// Close closes the rows and then any statement prepared for them
 func (a *RowsAdapter) Close() error {
 	err := a.rows.Close()
+	if a.stmt != nil {
+		if stmtErr := a.stmt.Close(); err == nil {
+			err = stmtErr
+		}
+	}
 	if a.cancel != nil {
 		a.cancel()
 	}
@@ -251,9 +271,11 @@ func (a *ResultAdapter) LastInsertId() (int64, error) {
 
 // TxAdapter adapts sql.Tx to domain.Tx
 type TxAdapter struct {
-	tx      *sql.Tx
-	cancel  context.CancelFunc
-	timeout time.Duration
+	tx       *sql.Tx
+	cancel   context.CancelFunc
+	release  func() error // ends the read-only session; run once after Commit or Rollback
+	timeout  time.Duration
+	readOnly bool // opened with TxOptions.ReadOnly; statements are prepared (see Query, Exec)
 }
 
 // statementContext preserves cancellation for the current MCP request while
@@ -268,39 +290,76 @@ func (a *TxAdapter) statementContext(ctx context.Context) (context.Context, cont
 
 // Commit commits the transaction and releases its lifetime context.
 func (a *TxAdapter) Commit() error {
-	err := a.tx.Commit()
-	if a.cancel != nil {
-		a.cancel()
-	}
-	return err
+	return a.end(a.tx.Commit())
 }
 
 // Rollback rolls back the transaction and releases its lifetime context.
 func (a *TxAdapter) Rollback() error {
-	err := a.tx.Rollback()
+	return a.end(a.tx.Rollback())
+}
+
+// end releases what the transaction held, whether it ended cleanly or not:
+// the read-only session (once) and the lifetime context.
+func (a *TxAdapter) end(err error) error {
+	if release := a.release; release != nil {
+		a.release = nil
+		err = errors.Join(err, release())
+	}
 	if a.cancel != nil {
 		a.cancel()
 	}
 	return err
 }
 
-// Query executes a query within the transaction
+// Query executes a query within the transaction. In a read-only transaction
+// the query is prepared, so the server accepts exactly one statement and
+// rejects stacked ones; the statement is closed together with the rows.
 func (a *TxAdapter) Query(ctx context.Context, query string, args ...interface{}) (domain.Rows, error) {
 	stmtCtx, cancel := a.statementContext(ctx)
-	rows, err := a.tx.QueryContext(stmtCtx, query, args...)
+	if !a.readOnly {
+		rows, err := a.tx.QueryContext(stmtCtx, query, args...)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		return &RowsAdapter{rows: rows, cancel: cancel}, nil
+	}
+
+	stmt, err := a.tx.PrepareContext(stmtCtx, query)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	return &RowsAdapter{rows: rows, cancel: cancel}, nil
+	rows, err := stmt.QueryContext(stmtCtx, args...)
+	if err != nil {
+		cancel()
+		return nil, errors.Join(err, stmt.Close())
+	}
+	return &RowsAdapter{rows: rows, cancel: cancel, stmt: stmt}, nil
 }
 
-// Exec executes a statement within the transaction
+// Exec executes a statement within the transaction. As in Query, a read-only
+// transaction prepares the statement so the server accepts exactly one.
 func (a *TxAdapter) Exec(ctx context.Context, statement string, args ...interface{}) (domain.Result, error) {
 	stmtCtx, cancel := a.statementContext(ctx)
 	defer cancel()
-	result, err := a.tx.ExecContext(stmtCtx, statement, args...)
+	if !a.readOnly {
+		result, err := a.tx.ExecContext(stmtCtx, statement, args...)
+		if err != nil {
+			return nil, err
+		}
+		return &ResultAdapter{result: result}, nil
+	}
+
+	stmt, err := a.tx.PrepareContext(stmtCtx, statement)
 	if err != nil {
+		return nil, err
+	}
+	result, err := stmt.ExecContext(stmtCtx, args...)
+	if err != nil {
+		return nil, errors.Join(err, stmt.Close())
+	}
+	if err := stmt.Close(); err != nil {
 		return nil, err
 	}
 	return &ResultAdapter{result: result}, nil

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/FreePeak/db-mcp-server/internal/domain"
-	"github.com/FreePeak/db-mcp-server/internal/logger"
 )
 
 // costExplainSQL returns the EXPLAIN statement that yields the planner cost
@@ -104,7 +103,7 @@ func sumMySQLQueryCost(node interface{}, total *float64, found *bool) error {
 // is above limit. The EXPLAIN goes straight to the engine rather than through
 // ExecuteQuery, so it stays out of audit and performance tracking. Failing to
 // obtain or read an estimate denies the statement.
-func (uc *DatabaseUseCase) checkQueryCost(ctx context.Context, dbID string, db domain.Database, dbType, sql string, params []interface{}, limit float64) error {
+func (uc *DatabaseUseCase) checkQueryCost(ctx context.Context, dbID string, db domain.Database, dbType, sql string, params []interface{}, readOnlyTx bool, limit float64) error {
 	dbType = strings.ToLower(dbType)
 	body := strings.TrimRight(strings.TrimSpace(sql), "; \t\r\n")
 	// The cost gate estimates exactly one statement.
@@ -115,7 +114,7 @@ func (uc *DatabaseUseCase) checkQueryCost(ctx context.Context, dbID string, db d
 	if !ok {
 		return fmt.Errorf("max_query_cost: engine %q has no cost estimate on database %q", dbType, dbID)
 	}
-	planJSON, err := readPlanJSON(ctx, db, explainSQL, params)
+	planJSON, err := readPlanJSON(ctx, db, explainSQL, params, readOnlyTx)
 	if err != nil {
 		return fmt.Errorf("max_query_cost: query denied, cost estimate unavailable on database %q: %w", dbID, err)
 	}
@@ -130,15 +129,17 @@ func (uc *DatabaseUseCase) checkQueryCost(ctx context.Context, dbID string, db d
 }
 
 // readPlanJSON runs an EXPLAIN statement and returns the plan text from its
-// first column of the first row.
-func readPlanJSON(ctx context.Context, db domain.Database, explainSQL string, params []interface{}) (string, error) {
-	rows, err := db.Query(ctx, explainSQL, params...)
+// first column of the first row. With readOnlyTx the EXPLAIN runs inside the
+// read-only transaction, as the query it estimates does. A failed release is
+// returned, so the estimate is denied rather than trusted.
+func readPlanJSON(ctx context.Context, db domain.Database, explainSQL string, params []interface{}, readOnlyTx bool) (planJSON string, err error) {
+	rows, release, err := openRows(ctx, db, readOnlyTx, explainSQL, params)
 	if err != nil {
 		return "", err
 	}
 	defer func() {
-		if closeErr := rows.Close(); closeErr != nil {
-			logger.Error("error closing rows: %v", closeErr)
+		if relErr := release(); relErr != nil && err == nil {
+			err = relErr
 		}
 	}()
 	if !rows.Next() {
@@ -194,7 +195,7 @@ func queryCostLimit(ctx context.Context, db domain.Database) float64 {
 // enforceQueryCost applies the cost gate to an agent-issued query. It refuses
 // a raw EXPLAIN ANALYZE, which executes its statement, and estimates each
 // SELECT or WITH before it reaches the engine. Other statements are not gated.
-func (uc *DatabaseUseCase) enforceQueryCost(ctx context.Context, dbID string, db domain.Database, query string, params []interface{}) error {
+func (uc *DatabaseUseCase) enforceQueryCost(ctx context.Context, dbID string, db domain.Database, query string, params []interface{}, readOnlyTx bool) error {
 	limit := queryCostLimit(ctx, db)
 	if limit <= 0 {
 		return nil
@@ -209,7 +210,7 @@ func (uc *DatabaseUseCase) enforceQueryCost(ctx context.Context, dbID string, db
 	if err != nil {
 		return fmt.Errorf("max_query_cost: database type unavailable for %q: %w", dbID, err)
 	}
-	return uc.checkQueryCost(ctx, dbID, db, dbType, query, params, limit)
+	return uc.checkQueryCost(ctx, dbID, db, dbType, query, params, readOnlyTx, limit)
 }
 
 // isCostGatedRead reports whether a statement is a SELECT or WITH, optionally

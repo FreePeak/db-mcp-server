@@ -45,6 +45,7 @@ type Caller struct {
 	Session      string  // MCP session ID; empty when the transport has none
 	Tool         string  // MCP tool name of the call; empty outside tools/call
 	MaxQueryCost float64 // EXPLAIN cost ceiling from the caller's grant; 0 means none
+	ReadOnly     bool    // grant holds neither db:write nor db:admin; PostgreSQL calls run in a READ ONLY transaction
 }
 
 type callerKey struct{}

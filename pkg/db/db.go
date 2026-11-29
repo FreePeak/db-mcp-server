@@ -184,6 +184,9 @@ type Database interface {
 
 	// Transaction support
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+	// BeginReadOnly opens the transaction a read-only call runs in. release
+	// must run once the transaction has been committed or rolled back.
+	BeginReadOnly(ctx context.Context) (tx *sql.Tx, release func() error, err error)
 
 	// Connection management
 	Connect() error

@@ -105,6 +105,8 @@ type costDB struct {
 	plan       string
 	explainErr error
 	sent       []string
+	tx         *costTx
+	beginCalls int
 }
 
 func (c *costDB) Query(_ context.Context, query string, _ ...interface{}) (domain.Rows, error) {
@@ -120,10 +122,16 @@ func (c *costDB) Query(_ context.Context, query string, _ ...interface{}) (domai
 func (c *costDB) Exec(_ context.Context, _ string, _ ...interface{}) (domain.Result, error) {
 	return fakeResult{}, nil
 }
-func (c *costDB) Begin(_ context.Context, _ *domain.TxOptions) (domain.Tx, error) { return nil, nil }
-func (c *costDB) IsReadOnly() bool                                                { return false }
-func (c *costDB) MaxRows() int                                                    { return 0 }
-func (c *costDB) MaxQueryCost() float64                                           { return c.limit }
+func (c *costDB) Begin(_ context.Context, _ *domain.TxOptions) (domain.Tx, error) {
+	c.beginCalls++
+	if c.tx == nil {
+		return nil, nil
+	}
+	return c.tx, nil
+}
+func (c *costDB) IsReadOnly() bool      { return false }
+func (c *costDB) MaxRows() int          { return 0 }
+func (c *costDB) MaxQueryCost() float64 { return c.limit }
 
 // explainCount returns how many EXPLAIN statements reached the database.
 func (c *costDB) explainCount() int {
@@ -323,5 +331,85 @@ func TestExecuteExplain_AnalyzeIsGated(t *testing.T) {
 	// Plain EXPLAIN does not execute the statement, so it stays available.
 	if _, err := uc.ExecuteExplain(context.Background(), "pg1", stmt, false); err != nil {
 		t.Fatalf("plain EXPLAIN must not be gated, got: %v", err)
+	}
+}
+
+// costTx is a read-only transaction double for the cost gate. It answers
+// EXPLAIN with a canned plan and records the statements that run inside it.
+type costTx struct {
+	fakeROTx
+	plan string
+	sent []string
+}
+
+func (t *costTx) Query(_ context.Context, query string, _ ...interface{}) (domain.Rows, error) {
+	t.sent = append(t.sent, query)
+	if strings.HasPrefix(query, "EXPLAIN") {
+		return &fakeRows{columns: []string{"QUERY PLAN"}, data: [][]interface{}{{t.plan}}}, nil
+	}
+	return newFakeRows(1), nil
+}
+
+// TestRunQuery_CostGate_EstimateRunsInReadOnlyTx locks in that for a caller
+// without write scope the cost estimate runs inside the read-only transaction,
+// not on the pool, so it gets the same boundary as the query it gates.
+func TestRunQuery_CostGate_EstimateRunsInReadOnlyTx(t *testing.T) {
+	tx := &costTx{plan: pgPlanCheap}
+	db := &costDB{limit: 1000, plan: pgPlanCheap, tx: tx}
+	uc := newCostUseCase(db, "postgres")
+	ctx := WithCaller(context.Background(), Caller{Principal: "reader", ReadOnly: true})
+
+	if _, err := uc.ExecuteQueryMasked(ctx, "pg1", "SELECT 1", nil, false); err != nil {
+		t.Fatalf("query under the limit must run, got: %v", err)
+	}
+	if len(db.sent) != 0 {
+		t.Fatalf("no statement may run on the pool for a read-only caller, sent: %q", db.sent)
+	}
+	if want := []string{"EXPLAIN (FORMAT JSON) SELECT 1", "SELECT 1"}; strings.Join(tx.sent, "|") != strings.Join(want, "|") {
+		t.Fatalf("estimate and query must run inside the transaction; got %q, want %q", tx.sent, want)
+	}
+	if db.beginCalls != 2 || tx.rollbackCall != 2 {
+		t.Fatalf("each read-only statement needs its own rolled-back transaction; begin=%d rollback=%d", db.beginCalls, tx.rollbackCall)
+	}
+}
+
+// TestCheckQueryCost_DollarTagStackedStatementStaysInReadOnlyTx covers a
+// stacked statement hidden behind a non-ASCII dollar tag. The literal stripper
+// does not hide it from the single-statement check, so the estimate for a
+// read-only call must run only inside the rolled-back READ ONLY transaction
+// (where the repository prepares it as one statement), never on the pool.
+func TestCheckQueryCost_DollarTagStackedStatementStaysInReadOnlyTx(t *testing.T) {
+	const stacked = "SELECT $\u00e9$'$\u00e9$; COMMIT; DELETE FROM victims; --'"
+	if strings.Contains(stripSQLLiterals(stacked), ";") {
+		t.Skip("the stripper now hides the stacked tail; the transaction boundary is still covered below")
+	}
+	tx := &costTx{plan: pgPlanCheap}
+	db := &costDB{limit: 1000, plan: pgPlanCheap, tx: tx}
+	uc := newCostUseCase(db, "postgres")
+	ctx := WithCaller(context.Background(), Caller{Principal: "reader", ReadOnly: true})
+
+	_, _ = uc.ExecuteQueryMasked(ctx, "pg1", stacked, nil, false)
+	if len(db.sent) != 0 {
+		t.Fatalf("no statement may reach the pool for a read-only caller, sent: %q", db.sent)
+	}
+	if len(tx.sent) == 0 || !strings.HasPrefix(tx.sent[0], "EXPLAIN (FORMAT JSON) ") {
+		t.Fatalf("estimate must run inside the read-only transaction, got %q", tx.sent)
+	}
+}
+
+// TestExecuteExplain_AnalyzeCostEstimateStaysInReadOnlyTx locks in that the
+// estimate behind explain analyze uses the read-only transaction for a
+// read-only caller.
+func TestExecuteExplain_AnalyzeCostEstimateStaysInReadOnlyTx(t *testing.T) {
+	tx := &costTx{plan: pgPlanCheap}
+	db := &costDB{limit: 1000, plan: pgPlanCheap, tx: tx}
+	uc := newCostUseCase(db, "postgres")
+	ctx := WithCaller(context.Background(), Caller{Principal: "reader", ReadOnly: true})
+
+	if _, err := uc.ExecuteExplain(ctx, "pg1", "SELECT 1", true); err != nil {
+		t.Fatalf("explain analyze under the limit must run, got: %v", err)
+	}
+	if len(db.sent) != 0 {
+		t.Fatalf("no statement may reach the pool for a read-only caller, sent: %q", db.sent)
 	}
 }

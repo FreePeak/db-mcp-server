@@ -53,8 +53,8 @@ func (uc *DatabaseUseCase) ExecuteExplain(ctx context.Context, dbID, statement s
 
 	// The classifier sees through the EXPLAIN prefix, so data-modifying
 	// statements are refused here exactly as in ExecuteQuery.
-	if db.IsReadOnly() && IsWriteStatement(statement) {
-		return "", fmt.Errorf("database %q is configured as read-only; write statements are not allowed via explain", dbID)
+	if readOnlyCall(ctx, db) && IsWriteStatement(statement) {
+		return "", errReadOnlyCall(dbID)
 	}
 
 	dbType, err := uc.repo.GetDatabaseType(dbID)
@@ -66,7 +66,11 @@ func (uc *DatabaseUseCase) ExecuteExplain(ctx context.Context, dbID, statement s
 	// the database has a cost limit.
 	if analyze {
 		if limit := queryCostLimit(ctx, db); limit > 0 {
-			if err := uc.checkQueryCost(ctx, dbID, db, dbType, statement, nil, limit); err != nil {
+			readOnlyTx, err := uc.readOnlyTx(ctx, dbID, db)
+			if err != nil {
+				return "", err
+			}
+			if err := uc.checkQueryCost(ctx, dbID, db, dbType, statement, nil, readOnlyTx, limit); err != nil {
 				return "", err
 			}
 		}
