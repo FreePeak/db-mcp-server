@@ -431,6 +431,12 @@ func addOracleOptions(connStr string, config Config) string {
 	return connStr
 }
 
+// useModerncSQLite reports whether the pure-Go modernc.org/sqlite driver is
+// used. SQLCipher (an encryption key) needs mattn/go-sqlite3.
+func useModerncSQLite(config Config) bool {
+	return config.UseModerncDriver || config.EncryptionKey == ""
+}
+
 // buildSQLiteConnStr builds a SQLite connection string with all options
 func buildSQLiteConnStr(config Config) string {
 	// Validate and clean the database path
@@ -468,8 +474,13 @@ func buildSQLiteConnStr(config Config) string {
 		params.Set("_journal_mode", string(config.JournalMode))
 	}
 
-	// Foreign key constraints
-	params.Set("_foreign_keys", "enabled")
+	// Foreign key constraints. modernc.org/sqlite only reads _pragma=name(value)
+	// from the DSN; mattn/go-sqlite3 wants a boolean.
+	if useModerncSQLite(config) {
+		params.Add("_pragma", "foreign_keys(1)")
+	} else {
+		params.Set("_foreign_keys", "1")
+	}
 
 	// SQLCipher encryption key
 	if config.EncryptionKey != "" {
@@ -481,6 +492,11 @@ func buildSQLiteConnStr(config Config) string {
 	// Additional options
 	if config.Options != nil {
 		for key, value := range config.Options {
+			// _pragma can repeat; a user's busy_timeout must not drop foreign_keys
+			if key == "_pragma" {
+				params.Add(key, value)
+				continue
+			}
 			params.Set(key, value)
 		}
 	}
@@ -536,7 +552,7 @@ func NewDatabase(config Config) (Database, error) {
 		dsn = buildOracleConnStr(config)
 	case "sqlite":
 		// Choose driver based on configuration
-		if config.UseModerncDriver || config.EncryptionKey == "" {
+		if useModerncSQLite(config) {
 			driverName = "sqlite"
 		} else {
 			// Use mattn/go-sqlite3 driver for SQLCipher
