@@ -19,7 +19,7 @@ COPY . .
 RUN make build
 
 # Create a smaller production image
-FROM alpine:3.22
+FROM alpine:3.25
 
 # Install only the runtime packages needed by the server and health check.
 RUN apk upgrade --no-cache \
