@@ -41,7 +41,7 @@ func NewServerWrapper(mcpServer *server.MCPServer) *ServerWrapper {
 			Tools:     &sdkmcp.ToolCapabilities{ListChanged: true},
 			Prompts:   &sdkmcp.PromptCapabilities{ListChanged: true},
 			Resources: &sdkmcp.ResourceCapabilities{ListChanged: true},
-			Logging:   &sdkmcp.LoggingCapabilities{},
+			Logging:   &sdkmcp.LoggingCapabilities{}, //nolint:staticcheck // SA1019: still advertised to clients that negotiate a protocol version before 2026-07-28
 		}},
 	)
 	return &ServerWrapper{

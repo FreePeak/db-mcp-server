@@ -158,3 +158,77 @@ func TestStreamableHTTPHandler_RejectsUnknownSession(t *testing.T) {
 	newTestHandler().ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
+
+// TestStreamableHTTPHandler_CrossOriginProtection characterizes the SDK-level
+// cross-origin check behind originAllowed: a browser-marked cross-site POST is
+// refused, while non-browser, same-origin and trusted-origin POSTs pass.
+func TestStreamableHTTPHandler_CrossOriginProtection(t *testing.T) {
+	tests := []struct {
+		name       string
+		allowed    string
+		origin     string
+		fetchSite  string
+		wantStatus int
+		wantInBody string
+	}{
+		{
+			name:       "cross-site fetch metadata without Origin is refused",
+			fetchSite:  "cross-site",
+			wantStatus: http.StatusForbidden,
+			wantInBody: "cross-origin request detected",
+		},
+		{
+			name:       "same-site fetch metadata without Origin is refused",
+			fetchSite:  "same-site",
+			wantStatus: http.StatusForbidden,
+			wantInBody: "cross-origin request detected",
+		},
+		{
+			name:       "trusted Origin with cross-site fetch metadata passes",
+			allowed:    "https://allowed.example",
+			origin:     "https://allowed.example",
+			fetchSite:  "cross-site",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "trusted Origin that differs from Host passes without fetch metadata",
+			allowed:    "https://allowed.example",
+			origin:     "https://allowed.example",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "same-origin fetch metadata passes",
+			fetchSite:  "same-origin",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "user-initiated fetch metadata passes",
+			fetchSite:  "none",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "non-browser request without Origin or fetch metadata passes",
+			wantStatus: http.StatusOK,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MCP_ALLOWED_ORIGINS", tt.allowed)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(initializeBody(1)))
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("Content-Type", "application/json")
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+			if tt.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tt.fetchSite)
+			}
+			rec := httptest.NewRecorder()
+			newTestHandler().ServeHTTP(rec, req)
+			assert.Equal(t, tt.wantStatus, rec.Code, rec.Body.String())
+			if tt.wantInBody != "" {
+				assert.Contains(t, rec.Body.String(), tt.wantInBody)
+			}
+		})
+	}
+}
