@@ -204,11 +204,18 @@ func quoteIdent(dbType, name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
-// quoteRelation quotes a table name that may be schema-qualified ("schema.table"),
-// quoting each part through quoteIdent.
+// quoteRelation quotes a schema-qualified table name ("schema.table"), each part
+// through quoteIdent. The input must be an unquoted dotted name that already
+// matched mutTableRe ([A-Za-z0-9_$.] only), not user input with quoted parts.
+// PostgreSQL-family engines fold bare names to lower case, so their parts are
+// lower-cased first to hit the same table the unquoted capture SELECT resolves.
 func quoteRelation(dbType, name string) string {
+	fold := dbType == "postgres" || dbType == "timescale" || dbType == "timescaledb"
 	parts := strings.Split(name, ".")
 	for i, p := range parts {
+		if fold {
+			p = strings.ToLower(p)
+		}
 		parts[i] = quoteIdent(dbType, p)
 	}
 	return strings.Join(parts, ".")
