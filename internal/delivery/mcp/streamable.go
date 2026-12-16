@@ -32,9 +32,13 @@ func NewStreamableHTTPHandler(sdkServer *sdkmcp.Server) *StreamableHTTPHandler {
 		handler: sdkmcp.NewStreamableHTTPHandler(
 			func(*http.Request) *sdkmcp.Server { return sdkServer },
 			&sdkmcp.StreamableHTTPOptions{
-				JSONResponse:          true,
-				SessionTimeout:        5 * time.Minute,
-				CrossOriginProtection: crossOriginProtection(),
+				JSONResponse:   true,
+				SessionTimeout: 5 * time.Minute,
+				// SDK 1.4.1 always applies its own zero-value protection around
+				// the handler, so a wrapper alone would refuse trusted origins;
+				// the option is the only hook there. SDK 1.9.0 deprecates it in
+				// favour of a wrapper, which is equivalent from 1.9.0 on.
+				CrossOriginProtection: crossOriginProtection(), //nolint:staticcheck // SA1019: required on SDK 1.4.1, where the default protection cannot be replaced by a wrapper
 			},
 		),
 	}
