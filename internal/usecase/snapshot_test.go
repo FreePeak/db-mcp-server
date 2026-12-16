@@ -219,3 +219,30 @@ func TestSnapshotFailureDoesNotBlockExecution(t *testing.T) {
 		t.Fatalf("a failed capture must not register a snapshot; got %d", got)
 	}
 }
+
+// TestReverseSQLPerEngine: PostgreSQL needs numbered placeholders and MySQL
+// reads double-quoted names as strings.
+func TestReverseSQLPerEngine(t *testing.T) {
+	row := map[string]any{"id": 1, "amount": 5}
+	del := MutationSnapshot{Kind: "delete", Table: "orders", Columns: []string{"id", "amount"}}
+	upd := MutationSnapshot{Kind: "update", Table: "orders", Columns: []string{"id", "amount"}}
+
+	for _, tc := range []struct {
+		snap   MutationSnapshot
+		dbType string
+		want   string
+	}{
+		{del, "postgres", `INSERT INTO "orders" ("id", "amount") VALUES ($1, $2)`},
+		{upd, "postgres", `UPDATE "orders" SET "amount" = $1 WHERE "id" = $2`},
+		{del, "mysql", "INSERT INTO `orders` (`id`, `amount`) VALUES (?, ?)"},
+		{upd, "mysql", "UPDATE `orders` SET `amount` = ? WHERE `id` = ?"},
+	} {
+		got, _, _, err := reverseSQL(tc.snap, tc.dbType, row)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.dbType, tc.snap.Kind, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s %s:\n got %s\nwant %s", tc.dbType, tc.snap.Kind, got, tc.want)
+		}
+	}
+}

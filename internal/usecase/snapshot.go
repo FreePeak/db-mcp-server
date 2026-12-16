@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -194,10 +195,22 @@ func (uc *DatabaseUseCase) captureMutationSnapshot(ctx context.Context, db domai
 	return uc.snapshots.add(dbID, snap), nil
 }
 
-// quoteIdent wraps an identifier in double quotes (SQLite/PostgreSQL; MySQL
-// accepts them in ANSI mode) so a column named like a keyword still works.
-func quoteIdent(name string) string {
+// quoteIdent quotes an identifier for the engine so a column named like a
+// keyword still works: backticks for MySQL, double quotes otherwise.
+func quoteIdent(dbType, name string) string {
+	if dbType == "mysql" {
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+	}
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// placeholder returns the n-th (1-based) bind parameter for the engine.
+func placeholder(dbType string, n int) string {
+	switch dbType {
+	case "postgres", "timescale", "timescaledb":
+		return "$" + strconv.Itoa(n)
+	}
+	return "?"
 }
 
 // RollbackSnapshot reverses the mutation recorded in the snapshot:
@@ -220,10 +233,13 @@ func (uc *DatabaseUseCase) RollbackSnapshot(ctx context.Context, dbID, snapshotI
 		return fmt.Sprintf("Snapshot %s captured no rows — nothing to restore.", snapshotID), nil
 	}
 
-	tbl := quoteIdent(snap.Table)
+	dbType, err := uc.repo.GetDatabaseType(dbID)
+	if err != nil {
+		return "", fmt.Errorf("failed to get database type: %w", err)
+	}
 	restored := 0
 	for _, row := range snap.Rows {
-		q, args, ok, err := reverseSQL(snap, tbl, row)
+		q, args, ok, err := reverseSQL(snap, dbType, row)
 		if err != nil {
 			return "", err
 		}
@@ -239,16 +255,17 @@ func (uc *DatabaseUseCase) RollbackSnapshot(ctx context.Context, dbID, snapshotI
 }
 
 // reverseSQL builds the statement that undoes one captured row.
-func reverseSQL(snap MutationSnapshot, quotedTable string, row map[string]any) (string, []any, bool, error) {
+func reverseSQL(snap MutationSnapshot, dbType string, row map[string]any) (string, []any, bool, error) {
+	quotedTable := quoteIdent(dbType, snap.Table)
 	switch snap.Kind {
 	case "delete":
 		cols := make([]string, 0, len(snap.Columns))
 		placeholders := make([]string, 0, len(snap.Columns))
 		args := make([]any, 0, len(snap.Columns))
 		for _, c := range snap.Columns {
-			cols = append(cols, quoteIdent(c))
-			placeholders = append(placeholders, "?")
+			cols = append(cols, quoteIdent(dbType, c))
 			args = append(args, row[c])
+			placeholders = append(placeholders, placeholder(dbType, len(args)))
 		}
 		return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
 			quotedTable, strings.Join(cols, ", "), strings.Join(placeholders, ", ")), args, true, nil
@@ -264,15 +281,15 @@ func reverseSQL(snap MutationSnapshot, quotedTable string, row map[string]any) (
 			if c == "id" {
 				continue
 			}
-			sets = append(sets, quoteIdent(c)+" = ?")
 			args = append(args, row[c])
+			sets = append(sets, quoteIdent(dbType, c)+" = "+placeholder(dbType, len(args)))
 		}
 		if len(sets) == 0 {
 			return "", nil, false, nil
 		}
 		args = append(args, idVal)
-		return fmt.Sprintf("UPDATE %s SET %s WHERE %s = ?",
-			quotedTable, strings.Join(sets, ", "), quoteIdent("id")), args, true, nil
+		return fmt.Sprintf("UPDATE %s SET %s WHERE %s = %s",
+			quotedTable, strings.Join(sets, ", "), quoteIdent(dbType, "id"), placeholder(dbType, len(args))), args, true, nil
 
 	default:
 		return "", nil, false, fmt.Errorf("snapshot kind %q cannot be rolled back", snap.Kind)
