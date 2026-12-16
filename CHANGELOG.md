@@ -1,5 +1,12 @@
 # Changelog
 ## [Unreleased]
+### Changed
+- **SQLite foreign-key enforcement is on for every file database** (#145): `PRAGMA foreign_keys` is now really applied, so a foreign-key violation is refused and `ON DELETE CASCADE` deletes the child rows. The default modernc driver previously ignored the setting and left enforcement off. To keep the old behaviour for a connection, set `Options["_pragma"]="foreign_keys(0)"`. `:memory:` databases are unaffected
+- **SQLite journal mode is no longer forced to WAL by default**: a connection without `journal_mode` keeps the file's own mode, and a new file starts in rollback-journal mode. The default modernc driver ignored the old `_journal_mode` key, so modernc files were never forced to WAL and see no change. The mattn/SQLCipher driver (`use_modernc_driver: false`) did force WAL; its users who want WAL must set `journal_mode` to `WAL`
+- **An explicit `journal_mode` now takes effect with the modernc driver**, applied through `_pragma=journal_mode(<mode>)`. A writable connection with `"journal_mode": "WAL"` converts the file to WAL, and `"OFF"` really disables the rollback journal, which risks corruption after a crash. `journal_mode` is ignored on read-only connections
+### Fixed
+- Read-only SQLite connections never send a journaling pragma. modernc.org/sqlite v1.64.0 (Dependabot #128) parses the `_journal_mode` key that v1.33.1 ignores, so a forced WAL on a read-only open would fail with `attempt to write a readonly database`
+- A default writable SQLite open with the mattn/SQLCipher driver no longer converts the user's database file to WAL (header change plus `-wal` and `-shm` files)
 
 ## [v1.15.2] - 2026-11-25
 ### Changed (BREAKING)

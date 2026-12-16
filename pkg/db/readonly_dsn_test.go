@@ -3,8 +3,6 @@ package db
 import (
 	"strings"
 	"testing"
-
-	"github.com/lib/pq"
 )
 
 // TestBuildPostgresConnStr_ReadOnlyEngineEnforcement locks in the
@@ -57,12 +55,8 @@ func TestBuildPostgresConnStr_ReadOnlyKeepsOperatorOptions(t *testing.T) {
 		SSLMode: "disable", ReadOnly: true, Options: operator,
 	})
 
-	conn, err := pq.NewConnector(dsn)
-	if err != nil {
-		t.Fatalf("pq.NewConnector(%q) failed: %v", dsn, err)
-	}
 	want := "-c search_path=public -c default_transaction_read_only=on"
-	if got := pqConnectorOpt(conn, "options"); got != want {
+	if got := pqParsedOpts(t, dsn)["options"]; got != want {
 		t.Fatalf("parsed options = %q, want %q (dsn=%q)", got, want, dsn)
 	}
 	if n := strings.Count(dsn, "options="); n != 1 {
