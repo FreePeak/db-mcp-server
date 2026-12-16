@@ -156,9 +156,6 @@ func (c *Config) SetDefaults() {
 		}
 	}
 	if c.Type == "sqlite" {
-		if c.JournalMode == "" {
-			c.JournalMode = JournalWAL // Default to WAL mode for better concurrency
-		}
 		if c.CacheSize == 0 {
 			c.CacheSize = 2000 // Default cache size
 		}
@@ -469,17 +466,23 @@ func buildSQLiteConnStr(config Config) string {
 		// Cache size will be set via PRAGMA after connection
 	}
 
-	// Journal mode
-	if config.JournalMode != "" {
-		params.Set("_journal_mode", string(config.JournalMode))
-	}
-
 	// Foreign key constraints. modernc.org/sqlite only reads _pragma=name(value)
 	// from the DSN; mattn/go-sqlite3 wants a boolean.
 	if useModerncSQLite(config) {
 		params.Add("_pragma", "foreign_keys(1)")
 	} else {
 		params.Set("_foreign_keys", "1")
+	}
+
+	// Journal mode is opt-in: unset keeps the file's own mode. A journaling
+	// pragma is a write, so a mode=ro open never sends one (modernc v1.64+
+	// fails the open with SQLITE_READONLY).
+	if config.JournalMode != "" && !config.ReadOnly {
+		if useModerncSQLite(config) {
+			params.Add("_pragma", fmt.Sprintf("journal_mode(%s)", config.JournalMode))
+		} else {
+			params.Set("_journal_mode", string(config.JournalMode))
+		}
 	}
 
 	// SQLCipher encryption key

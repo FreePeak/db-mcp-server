@@ -1,10 +1,14 @@
 package db
 
 import (
-	"reflect"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
 	"strings"
 	"testing"
-	"unsafe"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/lib/pq"
@@ -54,8 +58,8 @@ func TestPQValue(t *testing.T) {
 
 // TestBuildPostgresConnStr_SpecialCharPassword asserts the exact DSN segment
 // for each problematic password, proves lib/pq accepts the DSN, and reads
-// back the parsed password from the driver's connector to prove a true
-// round-trip (not just string shape).
+// back the parsed password from the driver's startup handshake to prove a
+// true round-trip (not just string shape).
 func TestBuildPostgresConnStr_SpecialCharPassword(t *testing.T) {
 	cases := []struct {
 		password string
@@ -79,20 +83,15 @@ func TestBuildPostgresConnStr_SpecialCharPassword(t *testing.T) {
 			continue
 		}
 
-		conn, err := pq.NewConnector(dsn)
-		if err != nil {
-			t.Errorf("password %q: pq.NewConnector(%q) failed: %v", tc.password, dsn, err)
-			continue
-		}
-
-		if got := pqConnectorOpt(conn, "password"); got != tc.password {
+		opts := pqParsedOpts(t, dsn)
+		if got := opts["password"]; got != tc.password {
 			t.Errorf("password %q: driver parsed password %q (dsn=%q)", tc.password, got, dsn)
 		}
-		if got := pqConnectorOpt(conn, "user"); got != "user" {
+		if got := opts["user"]; got != "user" {
 			t.Errorf("password %q: driver parsed user %q (dsn=%q)", tc.password, got, dsn)
 		}
-		if got := pqConnectorOpt(conn, "dbname"); got != "db1" {
-			t.Errorf("password %q: driver parsed dbname %q (dsn=%q)", tc.password, got, dsn)
+		if got := opts["database"]; got != "db1" {
+			t.Errorf("password %q: driver parsed database %q (dsn=%q)", tc.password, got, dsn)
 		}
 	}
 }
@@ -129,12 +128,83 @@ func TestMySQLSpecialCharPasswordRegression(t *testing.T) {
 	}
 }
 
-// pqConnectorOpt reads one parsed connection option back out of a
-// pq.Connector. lib/pq stores the parsed key=value options in an unexported
-// map and exposes no accessor, so the test reaches it directly; this is the
-// only way to prove the driver parsed exactly what the builder intended.
-func pqConnectorOpt(c *pq.Connector, key string) string {
-	v := reflect.ValueOf(c).Elem().FieldByName("opts")
-	v = reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
-	return v.MapIndex(reflect.ValueOf(key)).String()
+// pqParsedOpts proves what lib/pq parsed out of a DSN without touching its
+// internals, which differ between releases: it connects with a Dialer that
+// hands back an in-memory pipe and plays the server side of the startup
+// handshake. The startup packet carries user, database and options; the
+// password arrives in reply to a cleartext authentication request. The
+// result maps those keys to the values the driver would send to a server.
+func pqParsedOpts(t *testing.T, dsn string) map[string]string {
+	t.Helper()
+	conn, err := pq.NewConnector(dsn)
+	if err != nil {
+		t.Fatalf("pq.NewConnector(%q) failed: %v", dsn, err)
+	}
+	clientSide, serverSide := net.Pipe()
+	conn.Dialer(pipeDialer{clientSide})
+
+	opts := map[string]string{}
+	served := make(chan error, 1)
+	go func() {
+		defer func() { _ = serverSide.Close() }()
+		_ = serverSide.SetDeadline(time.Now().Add(10 * time.Second))
+		var size [4]byte
+		if _, err := io.ReadFull(serverSide, size[:]); err != nil {
+			served <- err
+			return
+		}
+		// The length counts its own 4 bytes; the body needs the 4-byte version word.
+		length := binary.BigEndian.Uint32(size[:])
+		if length < 8 {
+			served <- fmt.Errorf("startup packet length %d, want at least 8", length)
+			return
+		}
+		startup := make([]byte, length-4)
+		if _, err := io.ReadFull(serverSide, startup); err != nil {
+			served <- err
+			return
+		}
+		if version := binary.BigEndian.Uint32(startup[:4]); version != 196608 {
+			served <- fmt.Errorf("startup protocol version %d, want 196608 (3.0)", version)
+			return
+		}
+		// 4 bytes of protocol version, then key\0value\0 pairs ending in \0.
+		fields := strings.Split(string(startup[4:]), "\x00")
+		for i := 0; i+1 < len(fields); i += 2 {
+			opts[fields[i]] = fields[i+1]
+		}
+		// AuthenticationCleartextPassword.
+		if _, err := serverSide.Write([]byte{'R', 0, 0, 0, 8, 0, 0, 0, 3}); err != nil {
+			served <- err
+			return
+		}
+		var head [5]byte // 'p' and the message length
+		if _, err := io.ReadFull(serverSide, head[:]); err != nil {
+			served <- err
+			return
+		}
+		body := make([]byte, binary.BigEndian.Uint32(head[1:])-4)
+		if _, err := io.ReadFull(serverSide, body); err != nil {
+			served <- err
+			return
+		}
+		opts["password"] = strings.TrimSuffix(string(body), "\x00")
+		served <- nil
+	}()
+
+	// The handshake ends when the server side closes; that error is expected.
+	if c, err := conn.Connect(context.Background()); err == nil {
+		_ = c.Close()
+	}
+	if err := <-served; err != nil {
+		t.Fatalf("fake postgres handshake for %q: %v", dsn, err)
+	}
+	return opts
+}
+
+type pipeDialer struct{ conn net.Conn }
+
+func (d pipeDialer) Dial(string, string) (net.Conn, error) { return d.conn, nil }
+func (d pipeDialer) DialTimeout(string, string, time.Duration) (net.Conn, error) {
+	return d.conn, nil
 }
