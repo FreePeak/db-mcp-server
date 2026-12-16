@@ -151,7 +151,7 @@ Oracle test environment manager:
 Three jobs run on every PR:
 
 1. **Build & Test** - Unit tests and build verification
-   - Go 1.26 (building from source needs Go 1.25 or newer)
+   - Go 1.26 (building from source needs Go 1.26 or newer)
    - Unit tests with `-short` flag
    - Build verification
 
