@@ -602,7 +602,7 @@ When using SQLite databases, you can leverage these additional configuration opt
 | `read_only` | boolean | false | Open database in read-only mode |
 | `max_rows` | integer | unlimited | Maximum rows returned per query; larger results are truncated with an explicit notice. Works on all database types; the query tool also caps the query server-side (see Production Guardrails). |
 | `cache_size` | integer | 2000 | SQLite cache size in pages |
-| `journal_mode` | string | "WAL" | Journal mode: DELETE, TRUNCATE, PERSIST, WAL, OFF |
+| `journal_mode` | string | none | Journal mode: DELETE, TRUNCATE, PERSIST, WAL, OFF. There is no default: the database file keeps its own mode, and WAL is opt-in. Ignored when `read_only` is true. |
 | `use_modernc_driver` | boolean | true | Use modernc.org/sqlite (CGO-free) or mattn/go-sqlite3 |
 
 ### SQLite Examples
@@ -645,10 +645,11 @@ When using SQLite databases, you can leverage these additional configuration opt
   "id": "reference_data",
   "type": "sqlite",
   "database_path": "./data/reference.db",
-  "read_only": true,
-  "journal_mode": "DELETE"
+  "read_only": true
 }
 ```
+
+`journal_mode` has no effect on read-only connections, so it is left out of this example.
 
 ## Oracle Configuration Options
 
