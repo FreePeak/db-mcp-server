@@ -135,7 +135,7 @@ func (uc *DatabaseUseCase) captureMutationSnapshot(ctx context.Context, db domai
 		return "", fmt.Errorf("could not determine target table")
 	}
 	kind := strings.ToLower(kindMatch[1])
-	table := stripSchema(tableMatch[1])
+	table := tableMatch[1]
 	where := findTopLevelWhere(statement)
 
 	query := "SELECT * FROM " + table
@@ -204,6 +204,23 @@ func quoteIdent(dbType, name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// quoteRelation quotes a schema-qualified table name ("schema.table"), each part
+// through quoteIdent. The input must be an unquoted dotted name that already
+// matched mutTableRe ([A-Za-z0-9_$.] only), not user input with quoted parts.
+// PostgreSQL-family engines fold bare names to lower case, so their parts are
+// lower-cased first to hit the same table the unquoted capture SELECT resolves.
+func quoteRelation(dbType, name string) string {
+	fold := dbType == "postgres" || dbType == "timescale" || dbType == "timescaledb"
+	parts := strings.Split(name, ".")
+	for i, p := range parts {
+		if fold {
+			p = strings.ToLower(p)
+		}
+		parts[i] = quoteIdent(dbType, p)
+	}
+	return strings.Join(parts, ".")
+}
+
 // placeholder returns the n-th (1-based) bind parameter for the engine.
 func placeholder(dbType string, n int) string {
 	switch dbType {
@@ -256,7 +273,7 @@ func (uc *DatabaseUseCase) RollbackSnapshot(ctx context.Context, dbID, snapshotI
 
 // reverseSQL builds the statement that undoes one captured row.
 func reverseSQL(snap MutationSnapshot, dbType string, row map[string]any) (string, []any, bool, error) {
-	quotedTable := quoteIdent(dbType, snap.Table)
+	quotedTable := quoteRelation(dbType, snap.Table)
 	switch snap.Kind {
 	case "delete":
 		cols := make([]string, 0, len(snap.Columns))

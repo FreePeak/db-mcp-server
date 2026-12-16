@@ -246,3 +246,113 @@ func TestReverseSQLPerEngine(t *testing.T) {
 		}
 	}
 }
+
+// TestSnapshotCapturesAndRestoresSchemaQualifiedTable: a DELETE against
+// billing.orders must snapshot and restore billing.orders, not the
+// same-named main.orders table.
+func TestSnapshotCapturesAndRestoresSchemaQualifiedTable(t *testing.T) {
+	raw := openSQLiteForTest(t)
+	// ATTACH is per connection; one connection keeps billing visible to every query.
+	raw.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		`ATTACH DATABASE ':memory:' AS billing`,
+		`CREATE TABLE main.orders (id INTEGER, name TEXT)`,
+		`CREATE TABLE billing.orders (id INTEGER, name TEXT)`,
+		`INSERT INTO main.orders (id, name) VALUES (1, 'wrong')`,
+		`INSERT INTO billing.orders (id, name) VALUES (1, 'right')`,
+	} {
+		if _, err := raw.Exec(stmt); err != nil {
+			t.Fatalf("setup %q failed: %v", stmt, err)
+		}
+	}
+	uc := NewDatabaseUseCase(&fakeRepo{db: &sqliteDB{db: raw}, dbType: "sqlite"})
+	ctx := context.Background()
+
+	if _, err := uc.ExecuteStatement(ctx, "db1", "DELETE FROM billing.orders WHERE id = 1", nil); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+	snaps := uc.ListSnapshots("db1")
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 snapshot, got %d", len(snaps))
+	}
+	if snaps[0].Table != "billing.orders" {
+		t.Fatalf("snapshot table = %q, want %q", snaps[0].Table, "billing.orders")
+	}
+
+	if _, err := uc.RollbackSnapshot(ctx, "db1", snaps[0].ID); err != nil {
+		t.Fatalf("rollback failed: %v", err)
+	}
+	var names []string
+	rows, err := raw.Query(`SELECT name FROM billing.orders WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("query billing failed: %v", err)
+	}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatalf("scan failed: %v", err)
+		}
+		names = append(names, n)
+	}
+	_ = rows.Close()
+	if len(names) != 1 || names[0] != "right" {
+		t.Fatalf("billing.orders after rollback = %v, want [right]", names)
+	}
+	var mainCount int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM main.orders`).Scan(&mainCount); err != nil {
+		t.Fatalf("count main failed: %v", err)
+	}
+	if mainCount != 1 {
+		t.Fatalf("main.orders was touched by the rollback; row count = %d, want 1", mainCount)
+	}
+	var mainID int
+	var mainName string
+	if err := raw.QueryRow(`SELECT id, name FROM main.orders`).Scan(&mainID, &mainName); err != nil {
+		t.Fatalf("read main row failed: %v", err)
+	}
+	if mainID != 1 || mainName != "wrong" {
+		t.Fatalf("main.orders row = (%d,%q), want (1,\"wrong\")", mainID, mainName)
+	}
+}
+
+func TestReverseSQLSchemaQualified(t *testing.T) {
+	row := map[string]any{"id": 1, "amount": 5}
+	del := MutationSnapshot{Kind: "delete", Table: "billing.orders", Columns: []string{"id", "amount"}}
+	upd := MutationSnapshot{Kind: "update", Table: "billing.orders", Columns: []string{"id", "amount"}}
+
+	mixedDel := MutationSnapshot{Kind: "delete", Table: "Billing.Orders", Columns: []string{"id", "amount"}}
+	mixedUpd := MutationSnapshot{Kind: "update", Table: "Billing.Orders", Columns: []string{"id", "amount"}}
+
+	for _, tc := range []struct {
+		snap   MutationSnapshot
+		dbType string
+		want   string
+	}{
+		{del, "postgres", `INSERT INTO "billing"."orders" ("id", "amount") VALUES ($1, $2)`},
+		{upd, "postgres", `UPDATE "billing"."orders" SET "amount" = $1 WHERE "id" = $2`},
+		{del, "timescaledb", `INSERT INTO "billing"."orders" ("id", "amount") VALUES ($1, $2)`},
+		{upd, "timescaledb", `UPDATE "billing"."orders" SET "amount" = $1 WHERE "id" = $2`},
+		{del, "sqlite", `INSERT INTO "billing"."orders" ("id", "amount") VALUES (?, ?)`},
+		{upd, "sqlite", `UPDATE "billing"."orders" SET "amount" = ? WHERE "id" = ?`},
+		{del, "mysql", "INSERT INTO `billing`.`orders` (`id`, `amount`) VALUES (?, ?)"},
+		{upd, "mysql", "UPDATE `billing`.`orders` SET `amount` = ? WHERE `id` = ?"},
+		{mixedDel, "postgres", `INSERT INTO "billing"."orders" ("id", "amount") VALUES ($1, $2)`},
+		{mixedUpd, "postgres", `UPDATE "billing"."orders" SET "amount" = $1 WHERE "id" = $2`},
+		{mixedDel, "timescale", `INSERT INTO "billing"."orders" ("id", "amount") VALUES ($1, $2)`},
+		{mixedUpd, "timescale", `UPDATE "billing"."orders" SET "amount" = $1 WHERE "id" = $2`},
+		{mixedDel, "timescaledb", `INSERT INTO "billing"."orders" ("id", "amount") VALUES ($1, $2)`},
+		{mixedUpd, "timescaledb", `UPDATE "billing"."orders" SET "amount" = $1 WHERE "id" = $2`},
+		{mixedDel, "mysql", "INSERT INTO `Billing`.`Orders` (`id`, `amount`) VALUES (?, ?)"},
+		{mixedUpd, "mysql", "UPDATE `Billing`.`Orders` SET `amount` = ? WHERE `id` = ?"},
+		{mixedDel, "sqlite", `INSERT INTO "Billing"."Orders" ("id", "amount") VALUES (?, ?)`},
+		{mixedUpd, "sqlite", `UPDATE "Billing"."Orders" SET "amount" = ? WHERE "id" = ?`},
+	} {
+		got, _, _, err := reverseSQL(tc.snap, tc.dbType, row)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.dbType, tc.snap.Kind, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s %s:\n got %s\nwant %s", tc.dbType, tc.snap.Kind, got, tc.want)
+		}
+	}
+}
