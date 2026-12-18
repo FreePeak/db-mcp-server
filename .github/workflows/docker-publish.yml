@@ -89,7 +89,7 @@ jobs:
         # Skipped in backfill mode (issue #83): its tag rules would add
         # `latest` and sha tags, which must not be pushed for old releases.
         if: github.event_name != 'workflow_dispatch' || inputs.tag == ''
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
