@@ -4,12 +4,12 @@ go 1.26.0
 
 require (
 	github.com/FreePeak/cortex v1.1.0
-	github.com/coreos/go-oidc/v3 v3.21.0
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/joho/godotenv v1.5.1
 	github.com/lib/pq v1.12.3
-	github.com/mattn/go-sqlite3 v1.14.53
-	github.com/modelcontextprotocol/go-sdk v1.9.0
+	github.com/mattn/go-sqlite3 v1.14.55
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/sijms/go-ora/v2 v2.9.0
 	go.uber.org/zap v1.28.0
 	modernc.org/sqlite v1.64.0
