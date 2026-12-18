@@ -21,7 +21,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Cache Go modules
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cache/go-build
@@ -118,7 +118,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Cache Go modules
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cache/go-build
@@ -282,7 +282,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Cache Go modules
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cache/go-build
@@ -292,7 +292,7 @@ jobs:
           ${{ runner.os }}-go-
 
     - name: Cache golangci-lint
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/go/bin/golangci-lint
         key: ${{ runner.os }}-golangci-lint-v2.15.0
