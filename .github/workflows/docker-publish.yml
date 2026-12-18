@@ -125,7 +125,7 @@ jobs:
       - name: Build image for scanning
         # Single-platform local image built from the same Dockerfile, so Trivy
         # scans what the multi-arch push below ships. Never pushed.
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64
@@ -169,7 +169,7 @@ jobs:
 
       - name: Build and push
         id: build_push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
