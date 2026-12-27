@@ -213,6 +213,13 @@ lifecycle, and JSON-RPC dispatch. The process refuses to start it without
 an API key; keep it behind a private TLS gateway until the identity and
 conformance rollout is complete.
 
+Stateful mode remains the default. Pass `-stateless` or set
+`DB_MCP_STATELESS=true` to run Streamable HTTP in stateless mode: each `POST`
+request is handled independently without reading or emitting `Mcp-Session-Id`
+(avoiding `404` session-not-found errors after idle timeouts, container
+restarts, or behind multiplexing MCP gateways), and `GET`/`DELETE` requests
+return `405 Method Not Allowed`.
+
 Provide the key through exactly one source: `DB_MCP_API_KEY`, `DB_MCP_API_KEY_FILE`,
 or the `-api-key` flag. Setting more than one is a startup error. The flag is
 visible in the process list, so it logs a warning; prefer the file or env var.
@@ -545,6 +552,7 @@ export DB_CONFIG='{"connections":[...]}'
 - `--version`: Print the build version and exit
 - `-allow-insecure-sse`: Explicitly allow legacy SSE for a private development proxy
 - `-api-key`: Bearer key for the experimental Streamable HTTP entrypoint. Visible in the process list and logs a warning; prefer `DB_MCP_API_KEY_FILE` or `DB_MCP_API_KEY`
+- `-stateless`: Run Streamable HTTP in stateless mode without server-side MCP sessions (also configurable via `DB_MCP_STATELESS`)
 - `-log-level`: Log level (`debug`, `info`, `warn`, `error`)
 - `-log-dir`: Directory for log files (default: `./logs` in current directory)
 - `-db-config`: Inline JSON database configuration
@@ -570,6 +578,7 @@ Values in a `.env` file are loaded first; real environment variables take preced
 | `TRANSPORT_MODE` | `stdio` (Docker image: `streamable`) | Transport mode when `-t` is not passed |
 | `SERVER_PORT` | `9092` | HTTP port |
 | `MCP_ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed by experimental Streamable HTTP |
+| `DB_MCP_STATELESS` | `false` | `true`/`1` runs Streamable HTTP in stateless mode without server-side MCP sessions |
 | `DB_MCP_API_KEY` | empty | Bearer key for experimental Streamable HTTP; keep it in a secret manager |
 | `DB_MCP_API_KEY_FILE` | empty | Path to a file holding the Bearer key (trailing newline trimmed; an empty or whitespace-only file is an error). Use for Docker/Kubernetes secrets |
 | `ALLOW_INSECURE_SSE` | unset | Docker image only: `true` passes `-allow-insecure-sse` so `TRANSPORT_MODE=sse` can start |

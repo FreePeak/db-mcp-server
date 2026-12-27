@@ -18,6 +18,14 @@ import (
 
 const maxStreamableRequestBody = 1 << 20
 
+// StreamableHTTPOptions configures StreamableHTTPHandler.
+type StreamableHTTPOptions struct {
+	// Stateless disables server-side MCP session tracking. Each POST request
+	// runs in an ephemeral session without reading or emitting Mcp-Session-Id,
+	// and GET/DELETE return 405 Method Not Allowed.
+	Stateless bool
+}
+
 // StreamableHTTPHandler applies the deployment-level Origin and body-size
 // checks, then delegates protocol semantics to the maintained MCP SDK.
 type StreamableHTTPHandler struct {
@@ -28,18 +36,28 @@ type StreamableHTTPHandler struct {
 // Streamable HTTP handler. The same SDK server is populated by ServerWrapper
 // as tools are registered.
 func NewStreamableHTTPHandler(sdkServer *sdkmcp.Server) *StreamableHTTPHandler {
+	return NewStreamableHTTPHandlerWithOptions(sdkServer, StreamableHTTPOptions{})
+}
+
+// NewStreamableHTTPHandlerWithOptions returns a bounded wrapper around the
+// official SDK Streamable HTTP handler configured with opts.
+func NewStreamableHTTPHandlerWithOptions(sdkServer *sdkmcp.Server, opts StreamableHTTPOptions) *StreamableHTTPHandler {
+	sdkOpts := &sdkmcp.StreamableHTTPOptions{
+		Stateless:    opts.Stateless,
+		JSONResponse: true,
+		// SDK 1.4.1 always applies its own zero-value protection around
+		// the handler, so a wrapper alone would refuse trusted origins;
+		// the option is the only hook there. SDK 1.9.0 deprecates it in
+		// favour of a wrapper, which is equivalent from 1.9.0 on.
+		CrossOriginProtection: crossOriginProtection(), //nolint:staticcheck // SA1019: required on SDK 1.4.1, where the default protection cannot be replaced by a wrapper
+	}
+	if !opts.Stateless {
+		sdkOpts.SessionTimeout = 5 * time.Minute
+	}
 	return &StreamableHTTPHandler{
 		handler: sdkmcp.NewStreamableHTTPHandler(
 			func(*http.Request) *sdkmcp.Server { return sdkServer },
-			&sdkmcp.StreamableHTTPOptions{
-				JSONResponse:   true,
-				SessionTimeout: 5 * time.Minute,
-				// SDK 1.4.1 always applies its own zero-value protection around
-				// the handler, so a wrapper alone would refuse trusted origins;
-				// the option is the only hook there. SDK 1.9.0 deprecates it in
-				// favour of a wrapper, which is equivalent from 1.9.0 on.
-				CrossOriginProtection: crossOriginProtection(), //nolint:staticcheck // SA1019: required on SDK 1.4.1, where the default protection cannot be replaced by a wrapper
-			},
+			sdkOpts,
 		),
 	}
 }

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,23 @@ func newTestHandler() *StreamableHTTPHandler {
 		Name:    "test-server",
 		Version: "1.0.0",
 	}, nil))
+}
+
+func newTestStatelessHandler() *StreamableHTTPHandler {
+	server := sdkmcp.NewServer(&sdkmcp.Implementation{
+		Name:    "test-server",
+		Version: "1.0.0",
+	}, nil)
+	server.AddTool(&sdkmcp.Tool{
+		Name:        "ping",
+		Description: "returns pong",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{
+			Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "pong"}},
+		}, nil
+	})
+	return NewStreamableHTTPHandlerWithOptions(server, StreamableHTTPOptions{Stateless: true})
 }
 
 func postStreamable(t *testing.T, handler http.Handler, body string, sessionID string) *httptest.ResponseRecorder {
@@ -231,4 +249,132 @@ func TestStreamableHTTPHandler_CrossOriginProtection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStreamableHTTPHandler_StatelessInitializeOmitsSessionID(t *testing.T) {
+	rec := postStreamable(t, newTestStatelessHandler(), initializeBody(1), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	assert.Empty(t, rec.Header().Get("Mcp-Session-Id"))
+
+	var response struct {
+		Result struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			ServerInfo      struct {
+				Name string `json:"name"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	assert.Equal(t, "2025-06-18", response.Result.ProtocolVersion)
+	assert.Equal(t, "test-server", response.Result.ServerInfo.Name)
+}
+
+func TestStreamableHTTPHandler_StatelessInitializedNotification(t *testing.T) {
+	rec := postStreamable(t, newTestStatelessHandler(), `{"jsonrpc":"2.0","method":"notifications/initialized"}`, "")
+	assert.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	assert.Empty(t, rec.Body.Bytes())
+	assert.Empty(t, rec.Header().Get("Mcp-Session-Id"))
+}
+
+func TestStreamableHTTPHandler_StatelessDirectToolsWithoutInitialize(t *testing.T) {
+	handler := newTestStatelessHandler()
+
+	listRec := postStreamable(t, handler, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, "")
+	require.Equal(t, http.StatusOK, listRec.Code, listRec.Body.String())
+	assert.Empty(t, listRec.Header().Get("Mcp-Session-Id"))
+
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(listRec.Body.Bytes(), &listResp))
+	require.Len(t, listResp.Result.Tools, 1)
+	assert.Equal(t, "ping", listResp.Result.Tools[0].Name)
+
+	callRec := postStreamable(t, handler, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}`, "")
+	require.Equal(t, http.StatusOK, callRec.Code, callRec.Body.String())
+	assert.Empty(t, callRec.Header().Get("Mcp-Session-Id"))
+
+	var callResp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(callRec.Body.Bytes(), &callResp))
+	require.Len(t, callResp.Result.Content, 1)
+	assert.Equal(t, "pong", callResp.Result.Content[0].Text)
+}
+
+func TestStreamableHTTPHandler_StatelessIgnoresStaleSessionID(t *testing.T) {
+	handler := newTestStatelessHandler()
+
+	listRec := postStreamable(t, handler, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, "stale-expired-session")
+	require.Equal(t, http.StatusOK, listRec.Code, listRec.Body.String())
+	assert.Empty(t, listRec.Header().Get("Mcp-Session-Id"))
+
+	callRec := postStreamable(t, handler, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}`, "stale-expired-session")
+	require.Equal(t, http.StatusOK, callRec.Code, callRec.Body.String())
+	assert.Empty(t, callRec.Header().Get("Mcp-Session-Id"))
+}
+
+func TestStreamableHTTPHandler_StatelessRejectsGETAndDELETE(t *testing.T) {
+	handler := newTestStatelessHandler()
+
+	getReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	getReq.Header.Set("Accept", "text/event-stream")
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	assert.Equal(t, http.StatusMethodNotAllowed, getRec.Code)
+	assert.Equal(t, "POST", getRec.Header().Get("Allow"))
+
+	for _, sessionID := range []string{"", "stale-session"} {
+		delReq := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+		if sessionID != "" {
+			delReq.Header.Set("Mcp-Session-Id", sessionID)
+		}
+		delRec := httptest.NewRecorder()
+		handler.ServeHTTP(delRec, delReq)
+		assert.Equal(t, http.StatusMethodNotAllowed, delRec.Code)
+		assert.Equal(t, "POST", delRec.Header().Get("Allow"))
+	}
+}
+
+func TestStreamableHTTPHandler_StatelessPreservesSecurityChecks(t *testing.T) {
+	t.Run("disallowed origin", func(t *testing.T) {
+		t.Setenv("MCP_ALLOWED_ORIGINS", "https://allowed.example")
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(initializeBody(1)))
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		newTestStatelessHandler().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	})
+
+	t.Run("oversized body", func(t *testing.T) {
+		body := append([]byte(`{"jsonrpc":"2.0","id":1,"method":"`), bytes.Repeat([]byte("a"), maxStreamableRequestBody+1)...)
+		rec := postStreamable(t, newTestStatelessHandler(), string(body), "")
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	})
+
+	t.Run("non-json content type", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(initializeBody(1)))
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+		newTestStatelessHandler().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+	})
+
+	t.Run("bearer auth rejects missing key", func(t *testing.T) {
+		handler := APIKeyAuth("secret")(newTestStatelessHandler())
+		rec := postStreamable(t, handler, initializeBody(1), "")
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
 }
