@@ -88,7 +88,15 @@ func main() {
 	unifiedTools := flag.Bool("unified-tools", false, "Register unified tools with database parameter instead of per-database tools")
 	healthPort := flag.Int("health-port", 9093, "Port for the /health HTTP endpoint (0 to disable; served in both SSE and Streamable HTTP modes)")
 	apiKey := flag.String("api-key", "", "API key required to authenticate HTTP/SSE clients (Authorization: Bearer <key>); visible in the process list, so prefer DB_MCP_API_KEY or DB_MCP_API_KEY_FILE. Empty disables auth. Applied to the streamable HTTP transport; compose with mcp.APIKeyAuth in your own reverse proxy for the SSE transport.")
+	stateless := flag.Bool("stateless", false, "Run the streamable HTTP transport in stateless mode without server-side MCP sessions (also configurable via DB_MCP_STATELESS)")
 	flag.Parse()
+
+	statelessFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "stateless" {
+			statelessFlagSet = true
+		}
+	})
 
 	if *showVersion {
 		fmt.Println(version)
@@ -186,6 +194,15 @@ func main() {
 	writeAgentKeysWarning(os.Stderr, agentKeysWarning)
 	if agentKeysWarning != "" {
 		logger.Warn("%s", agentKeysWarning)
+	}
+	streamableStateless, statelessWarning, err := streamableStatelessSettings(cfg.TransportMode, *stateless, statelessFlagSet, os.Getenv("DB_MCP_STATELESS"))
+	if err != nil {
+		logger.Error("%v", err)
+		os.Exit(1)
+	}
+	writeStartupWarning(os.Stderr, statelessWarning)
+	if statelessWarning != "" {
+		logger.Warn("%s", statelessWarning)
 	}
 	if err := validateTransportAuth(cfg.TransportMode, *apiKey != "" || agentKeysFile != "", oidcIssuer != "", *allowInsecureSSE); err != nil {
 		logger.Error("%v", err)
@@ -441,7 +458,13 @@ func main() {
 		} else {
 			authMiddleware = mcp.APIKeyAuthWithScopes(*apiKey, apiScopes)
 		}
-		streamableHandler := authMiddleware(mcp.NewStreamableHTTPHandler(toolRegistry.ServerAdapter().SDKServer()))
+		streamableHandler := authMiddleware(mcp.NewStreamableHTTPHandlerWithOptions(
+			toolRegistry.ServerAdapter().SDKServer(),
+			mcp.StreamableHTTPOptions{Stateless: streamableStateless},
+		))
+		if streamableStateless {
+			logger.Info("Streamable HTTP stateless mode enabled (no server-side sessions)")
+		}
 
 		mux := http.NewServeMux()
 		if err := mcp.MountStreamableRoutes(mux, os.Getenv, apiScopes, streamableHandler); err != nil {
@@ -494,13 +517,18 @@ func main() {
 	logger.Info("Server shutdown complete")
 }
 
-// writeAgentKeysWarning prints a non-empty warning to w. Stdout carries MCP
+// writeStartupWarning prints a non-empty warning to w. Stdout carries MCP
 // traffic and stdio logs go to a file, so the operator sees it on stderr.
-func writeAgentKeysWarning(w io.Writer, warning string) {
+func writeStartupWarning(w io.Writer, warning string) {
 	if warning == "" {
 		return
 	}
 	fmt.Fprintln(w, warning) //nolint:errcheck // no other channel exists to report a failed stderr write
+}
+
+// writeAgentKeysWarning prints a non-empty warning to w.
+func writeAgentKeysWarning(w io.Writer, warning string) {
+	writeStartupWarning(w, warning)
 }
 
 // oidcRolesSettings resolves DB_MCP_OIDC_ROLES_FILE. Roles reach requests only

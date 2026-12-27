@@ -100,6 +100,80 @@ func TestServerWrapperSDKStreamableRoundTrip(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestServerWrapperSDKStreamableStatelessRoundTrip(t *testing.T) {
+	wrapper := NewServerWrapper(cortexServer.NewMCPServer("test", "1.0.0", nil))
+	tool := cortexTools.NewTool(
+		"echo",
+		cortexTools.WithDescription("echo text"),
+		cortexTools.WithString("text", cortexTools.Description("text to echo"), cortexTools.Required()),
+	)
+	var seen usecase.Caller
+	err := wrapper.AddTool(context.Background(), tool, func(ctx context.Context, request cortexServer.ToolCallRequest) (interface{}, error) {
+		seen = usecase.CallerFromContext(ctx)
+		text := request.Parameters["text"].(string)
+		if text == "error" {
+			return nil, errors.New("tool failed")
+		}
+		return &Response{
+			Content:  []TextContent{{Type: "text", Text: "echo:" + text}},
+			Metadata: map[string]interface{}{"transactionId": "tx-test"},
+		}, nil
+	})
+	require.NoError(t, err)
+
+	httpServer := httptest.NewServer(NewStreamableHTTPHandlerWithOptions(
+		wrapper.SDKServer(),
+		StreamableHTTPOptions{Stateless: true},
+	))
+	defer httpServer.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{
+		Endpoint:             httpServer.URL,
+		HTTPClient:           httpServer.Client(),
+		DisableStandaloneSSE: true,
+	}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	tools, err := session.ListTools(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, tools.Tools, 1)
+	require.Equal(t, "echo", tools.Tools[0].Name)
+
+	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "echo",
+		Arguments: map[string]any{"text": "hello"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, result.Content, 1)
+	textContent, ok := result.Content[0].(*sdkmcp.TextContent)
+	require.True(t, ok)
+	require.Equal(t, "echo:hello", textContent.Text)
+	require.Equal(t, "tx-test", result.Meta["transactionId"])
+	require.Empty(t, seen.Session, "stateless streamable tool call must not carry an MCP session ID")
+
+	errorResult, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "echo",
+		Arguments: map[string]any{"text": "error"},
+	})
+	require.NoError(t, err)
+	require.True(t, errorResult.IsError)
+	require.Len(t, errorResult.Content, 1)
+	errorText, ok := errorResult.Content[0].(*sdkmcp.TextContent)
+	require.True(t, ok)
+	require.Equal(t, "tool failed", errorText.Text)
+
+	_, err = session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "echo",
+		Arguments: []string{"not-an-object"},
+	})
+	require.Error(t, err)
+}
+
 func TestAdaptCortexHandlerEnforcesStatementScope(t *testing.T) {
 	calls := 0
 	handler := adaptCortexHandler(func(context.Context, cortexServer.ToolCallRequest) (interface{}, error) {
